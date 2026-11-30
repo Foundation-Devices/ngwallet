@@ -175,6 +175,7 @@ impl MultiSigSigner {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(try_from = "UncheckedMultiSigDetails")]
 pub struct MultiSigDetails {
     pub policy_threshold: usize,  // aka M
     pub policy_total_keys: usize, // aka N
@@ -182,6 +183,33 @@ pub struct MultiSigDetails {
     pub network_kind: NetworkKind,
     // Signers are sorted on creation
     signers: Vec<MultiSigSigner>,
+}
+
+/// The serialized fields of a [`MultiSigDetails`], not yet checked.
+#[derive(Deserialize)]
+struct UncheckedMultiSigDetails {
+    policy_threshold: usize,
+    policy_total_keys: usize,
+    format: AddressType,
+    network_kind: NetworkKind,
+    signers: Vec<MultiSigSigner>,
+}
+
+/// Stored configs, backups and remote updates carry a [`MultiSigDetails`]
+/// too, and none of them is more trustworthy than a freshly imported one, so
+/// they all go through [`MultiSigDetails::new`].
+impl TryFrom<UncheckedMultiSigDetails> for MultiSigDetails {
+    type Error = anyhow::Error;
+
+    fn try_from(fields: UncheckedMultiSigDetails) -> Result<Self, Self::Error> {
+        Self::new(
+            fields.policy_threshold,
+            fields.policy_total_keys,
+            fields.format,
+            Some(fields.network_kind),
+            fields.signers,
+        )
+    }
 }
 
 impl PartialEq for MultiSigDetails {
@@ -296,6 +324,15 @@ impl MultiSigDetails {
         }
 
         for signer in &signers {
+            // Descriptors and PSBT checks parse the path back later, so it has
+            // to parse now.
+            signer.get_derivation().with_context(|| {
+                format!(
+                    "Multisig signer has an invalid derivation path: {}",
+                    signer.derivation
+                )
+            })?;
+
             let signer_network: NetworkKind = signer.get_pubkey()?.network.into();
 
             // Ensure that all pubkeys indicate the same network kind, also checks against the specified network_kind
@@ -679,15 +716,10 @@ impl MultiSigDetails {
         &self,
         signer: &MultiSigSigner,
         keychain: KeychainKind,
-    ) -> Option<DescriptorPublicKey> {
-        let (fingerprint, derivation_path, pubkey) = match (
-            signer.get_fingerprint(),
-            signer.get_derivation(),
-            signer.get_pubkey(),
-        ) {
-            (f, Ok(d), Ok(p)) => (f, d, p),
-            _ => return None,
-        };
+    ) -> Result<DescriptorPublicKey, bip32::Error> {
+        let fingerprint = signer.get_fingerprint();
+        let derivation_path = signer.get_derivation()?;
+        let pubkey = signer.get_pubkey()?;
         let path = DerivationPath::master().child(ChildNumber::Normal {
             index: keychain as u32,
         });
@@ -697,7 +729,7 @@ impl MultiSigDetails {
             derivation_path: path,
             wildcard: Wildcard::Unhardened,
         };
-        Some(DescriptorPublicKey::XPub(descriptor_x_key))
+        Ok(DescriptorPublicKey::XPub(descriptor_x_key))
     }
 
     pub fn to_descriptor<C: Signing>(
@@ -712,11 +744,13 @@ impl MultiSigDetails {
         ),
         anyhow::Error,
     > {
+        // Every signer has to make it into the descriptor: leaving one out
+        // would describe a different wallet than the policy.
         let signers = self
             .signers
             .iter()
-            .filter_map(|s| self.signer_to_xpub(s, keychain))
-            .collect::<Vec<DescriptorPublicKey>>();
+            .map(|s| self.signer_to_xpub(s, keychain))
+            .collect::<Result<Vec<DescriptorPublicKey>, _>>()?;
 
         let descriptor = match self.format {
             AddressType::P2sh => BdkDescriptor::<DescriptorPublicKey>::new_sh_sortedmulti(
@@ -2432,5 +2466,57 @@ Format: P2WSH
 
         assert_eq!(multisig_a, multisig_b);
         assert_eq!(multisig_a.sha256(), multisig_b.sha256())
+    }
+
+    #[test]
+    fn deserializing_multisig_runs_the_constructor_checks() {
+        let (multisig, _) = MultiSigDetails::from_config("Name: Multisig 2-of-2 Test
+Policy: 2 of 2
+Derivation: m/48'/1'/0'/2'
+Format: P2WSH
+
+AB88DE89: tpubDFUc8ddWCzA8kC195Zn6UitBcBGXbPbtjktU2dk2Deprnf6sR15GAyHLQKUjAPa3gqD74g7Eea3NSqkb9FfYRZzEm2MTbCtTDZAKSHezJwb
+662A42E4: tpubDFGqX4Ge633XixPNo4uF5h6sPkv32bwJrknDmmPGMq8Tn3Pu9QgWfk5hUiDe7gvv2eaFeaHXgjiZwKvnP3AhusoaWBK3qTv8cznyHxxGoSF").unwrap();
+        let valid = serde_json::to_value(&multisig).unwrap();
+        assert_eq!(
+            serde_json::from_value::<MultiSigDetails>(valid.clone()).unwrap(),
+            multisig
+        );
+
+        // The same cosigner twice leaves a 2-of-2 with one key.
+        let mut duplicate = valid.clone();
+        duplicate["signers"][1] = duplicate["signers"][0].clone();
+        assert!(serde_json::from_value::<MultiSigDetails>(duplicate).is_err());
+
+        let mut single_signature = valid.clone();
+        single_signature["policy_threshold"] = 1.into();
+        assert!(serde_json::from_value::<MultiSigDetails>(single_signature).is_err());
+
+        let mut unparseable_path = valid;
+        unparseable_path["signers"][0]["derivation"] = "m/48'/1'/x'/2'".into();
+        assert!(serde_json::from_value::<MultiSigDetails>(unparseable_path).is_err());
+    }
+
+    #[test]
+    fn descriptor_never_leaves_out_a_signer() {
+        let secp = Secp256k1::new();
+        let path = DerivationPath::from_str("m/48'/1'/0'/2'").unwrap();
+        let signers = (1..=3u8)
+            .map(|seed| {
+                let master = Xpriv::new_master(NetworkKind::Test, &[seed; 32]).unwrap();
+                let xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap());
+                MultiSigSigner::new(&path, &master.fingerprint(&secp), &xpub)
+            })
+            .collect();
+        let mut multisig = MultiSigDetails::new(2, 3, AddressType::P2wsh, None, signers).unwrap();
+        // A path `new` would refuse, as a config stored before that check
+        // could still hold. Dropping that signer would leave a valid 2-of-2.
+        multisig.signers[0].derivation = "m/48'/1'/x'/2'".to_string();
+
+        assert!(
+            multisig
+                .to_descriptor(KeychainKind::External, &secp, None)
+                .is_err()
+        );
     }
 }

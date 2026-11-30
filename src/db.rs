@@ -197,15 +197,12 @@ impl MetaStorage for RedbMetaStorage {
 
     fn get_config(&self) -> Result<Option<NgAccountConfig>> {
         let read_txn = self.db.begin_read()?;
-        match read_txn.open_table(ACCOUNT_CONFIG) {
-            Ok(table) => match table.get("config") {
-                Ok(v) => {
-                    let config: NgAccountConfig = serde_json::from_str(v.unwrap().value()).unwrap();
-                    Ok(Some(config))
-                }
-                Err(e) => Err(anyhow::anyhow!(e.to_string())),
-            },
-            Err(e) => Err(anyhow::anyhow!(e.to_string())),
+        let table = read_txn.open_table(ACCOUNT_CONFIG)?;
+        match table.get("config")? {
+            Some(value) => serde_json::from_str(value.value())
+                .map(Some)
+                .with_context(|| "Failed to parse account config"),
+            None => Ok(None),
         }
     }
 
@@ -250,5 +247,65 @@ impl MetaStorage for RedbMetaStorage {
 
     fn persist(&self) -> Result<bool> {
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MultiSigDetails;
+    use bdk_wallet::bitcoin::Network;
+    use redb::backends::InMemoryBackend;
+
+    fn memory_db() -> Database {
+        Builder::new()
+            .create_with_backend(InMemoryBackend::new())
+            .unwrap()
+    }
+
+    /// A stored multisig that fails the `MultiSigDetails` checks makes the
+    /// stored config an error to read, not a panic.
+    #[test]
+    fn stored_config_with_an_invalid_multisig_is_an_error() {
+        let (mut multisig, _) = MultiSigDetails::from_config("Name: Multisig 2-of-2 Test
+Policy: 2 of 2
+Derivation: m/48'/1'/0'/2'
+Format: P2WSH
+
+AB88DE89: tpubDFUc8ddWCzA8kC195Zn6UitBcBGXbPbtjktU2dk2Deprnf6sR15GAyHLQKUjAPa3gqD74g7Eea3NSqkb9FfYRZzEm2MTbCtTDZAKSHezJwb
+662A42E4: tpubDFGqX4Ge633XixPNo4uF5h6sPkv32bwJrknDmmPGMq8Tn3Pu9QgWfk5hUiDe7gvv2eaFeaHXgjiZwKvnP3AhusoaWBK3qTv8cznyHxxGoSF").unwrap();
+        let config = |multisig: MultiSigDetails| NgAccountConfig {
+            name: "Multisig".to_string(),
+            color: "red".to_string(),
+            seed_has_passphrase: false,
+            device_serial: None,
+            date_added: None,
+            preferred_address_type: AddressType::P2wsh,
+            index: 0,
+            descriptors: vec![],
+            date_synced: None,
+            network: Network::Testnet4,
+            id: "multisig".to_string(),
+            multisig: Some(multisig),
+            archived: false,
+            last_remote_sequence: 0,
+        };
+
+        let storage = RedbMetaStorage::from_db(memory_db());
+        storage
+            .set_config(&config(multisig.clone()).serialize())
+            .unwrap();
+        assert!(storage.get_config().unwrap().is_some());
+
+        multisig.policy_threshold = 3;
+        storage.set_config(&config(multisig).serialize()).unwrap();
+        assert!(storage.get_config().is_err());
+    }
+
+    #[test]
+    fn unreadable_stored_config_is_an_error() {
+        let storage = RedbMetaStorage::from_db(memory_db());
+        storage.set_config("not an account config").unwrap();
+        assert!(storage.get_config().is_err());
     }
 }
