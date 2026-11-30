@@ -1,6 +1,6 @@
 use crate::ngwallet::NgWallet;
 use crate::transaction::{BitcoinTransaction, Input, KeyChain, Output};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bdk_core::bitcoin::Sequence;
 use bdk_wallet::bitcoin::psbt::ExtractTxError;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
@@ -793,61 +793,6 @@ impl<P: WalletPersister> NgAccount<P> {
             //We only increment the index if the transaction is broadcasted.
             wallet.cancel_tx(&psbt.clone().unsigned_tx);
         }
-    }
-
-    ///TODO, verify inputs belongs to the wallet
-    pub fn get_bitcoin_tx_from_psbt(&self, psbt: &[u8]) -> Result<BitcoinTransaction> {
-        let psbt = Psbt::deserialize(psbt).with_context(|| "Failed to deserialize PSBT")?;
-        let account_id = self.config.read().unwrap().id.clone();
-        let transaction = psbt.clone().unsigned_tx;
-        let mut amount = 0;
-        let mut address = "".to_string();
-        for outputs in transaction.output.iter() {
-            let script = outputs.script_pubkey.clone();
-            for wallet in self.wallets.read().unwrap().iter() {
-                let bdk_wallet = wallet.bdk_wallet.lock().unwrap();
-                let derivation = bdk_wallet.derivation_of_spk(script.clone());
-                if derivation.is_none() {
-                    address = Address::from_script(&script, bdk_wallet.network())
-                        .unwrap()
-                        .to_string();
-                    amount = outputs.value.to_sat();
-                }
-            }
-            //check for self spends
-            if address.is_empty() {
-                for wallet in self.wallets.read().unwrap().iter() {
-                    let bdk_wallet = wallet.bdk_wallet.lock().unwrap();
-                    let derivation = bdk_wallet.derivation_of_spk(script.clone());
-                    if let Some((KeychainKind::External, _)) = derivation {
-                        address = Address::from_script(&script, bdk_wallet.network())
-                            .unwrap()
-                            .to_string();
-                        amount = outputs.value.to_sat();
-                    }
-                }
-            }
-        }
-
-        Ok(BitcoinTransaction {
-            tx_id: transaction.clone().compute_txid().to_string(),
-            block_height: 0,
-            confirmations: 0,
-            is_confirmed: false,
-            fee: psbt.fee().unwrap_or(Amount::from_sat(0)).to_sat(),
-            fee_rate: FeeRateSatPerKvb::from_bdk(
-                psbt.fee_rate()
-                    .unwrap_or(FeeRate::from_sat_per_vb_unchecked(1)),
-            ),
-            amount: amount as i64,
-            inputs: vec![],
-            address,
-            outputs: vec![],
-            note: None,
-            date: None,
-            vsize: 0,
-            account_id,
-        })
     }
 
     pub(crate) fn prepare_draft_transaction(
