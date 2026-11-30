@@ -527,6 +527,14 @@ where
         }
         has_our_input = true;
 
+        // A registered multisig only spends its own scripts. Our key on a
+        // single-sig input would sign for coins outside the multisig.
+        if registered_multisig.is_some()
+            && is_single_sig(&funding_utxo.script_pubkey, input.redeem_script.as_ref())
+        {
+            return Err(Error::FraudulentInput { index: i });
+        }
+
         if funding_utxo.script_pubkey.is_p2tr() {
             // Only single-sig P2TR supported for now.
             if input.tap_key_origins.len() != 1 {
@@ -1011,7 +1019,13 @@ fn validate_output<C>(
 where
     C: Signing + Verification,
 {
-    if !is_internal {
+    // A registered multisig's change and transfers are its own scripts. A
+    // single-sig output to one of our keys leaves the multisig, so show it
+    // as a payment.
+    let leaves_multisig = registered_multisig.is_some()
+        && is_single_sig(&txout.script_pubkey, output.redeem_script.as_ref());
+
+    if !is_internal || leaves_multisig {
         let kind = if txout.script_pubkey.is_op_return() {
             op_return::parse(txout)
         } else {
@@ -1044,6 +1058,16 @@ where
     } else {
         Err(Error::UnknownOutputScript { index })
     }
+}
+
+/// Whether `script_pubkey` is one of the single-key scripts: P2TR (only its
+/// key path is supported), P2WPKH, P2PKH, or P2WPKH nested in P2SH, where
+/// `redeem_script` is the P2SH script.
+fn is_single_sig(script_pubkey: &ScriptBuf, redeem_script: Option<&ScriptBuf>) -> bool {
+    script_pubkey.is_p2tr()
+        || script_pubkey.is_p2wpkh()
+        || script_pubkey.is_p2pkh()
+        || (script_pubkey.is_p2sh() && redeem_script.is_some_and(|script| script.is_p2wpkh()))
 }
 
 /// The fingerprints of every key the inputs list in either key map.
