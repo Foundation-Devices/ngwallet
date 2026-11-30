@@ -14,13 +14,14 @@ use bdk_wallet::miniscript::descriptor::{DescriptorXKey, Wildcard};
 use bdk_wallet::miniscript::descriptor::{Sh, Wpkh};
 use bdk_wallet::miniscript::{ForEachKey, Miniscript};
 use bdk_wallet::template::Bip49Public;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub fn validate_output<C: Signing + Verification>(
     secp: &Secp256k1<C>,
     output: &psbt::Output,
     txout: &TxOut,
     network: Network,
+    spent_accounts: &HashSet<u32>,
     index: usize,
     registered_multisig: Option<&MultiSigDetails>,
 ) -> Result<PsbtOutput, Error> {
@@ -32,7 +33,7 @@ pub fn validate_output<C: Signing + Verification>(
         .ok_or_else(|| Error::MissingRedeemScript { index })?;
 
     if redeem_script.is_p2wpkh() {
-        validate_p2wpkh_nested_in_p2sh_output(output, txout, network, index)
+        validate_p2wpkh_nested_in_p2sh_output(output, txout, network, spent_accounts, index)
     } else if redeem_script.is_p2wsh() {
         let witness_script = output
             .witness_script
@@ -129,6 +130,7 @@ fn validate_p2wpkh_nested_in_p2sh_output(
     output: &psbt::Output,
     txout: &TxOut,
     network: Network,
+    spent_accounts: &HashSet<u32>,
     index: usize,
 ) -> Result<PsbtOutput, Error> {
     if output.bip32_derivation.len() != 1 {
@@ -149,7 +151,7 @@ fn validate_p2wpkh_nested_in_p2sh_output(
 
     Ok(PsbtOutput {
         amount: txout.value,
-        kind: OutputKind::from_derivation_path(&source.1, 49, network, address)?,
+        kind: OutputKind::from_derivation_path(&source.1, 49, network, spent_accounts, address)?,
     })
 }
 
@@ -449,6 +451,7 @@ mod tests {
             &output,
             &txout(),
             Network::Bitcoin,
+            &HashSet::new(),
             0,
             None,
         );
@@ -470,6 +473,7 @@ mod tests {
             &output,
             &txout(),
             Network::Bitcoin,
+            &HashSet::new(),
             0,
             None,
         );
@@ -489,6 +493,7 @@ mod tests {
             &output,
             &txout(),
             Network::Bitcoin,
+            &HashSet::new(),
             0,
             None,
         );
@@ -509,6 +514,7 @@ mod tests {
             &output,
             &txout(),
             Network::Bitcoin,
+            &HashSet::new(),
             4,
             None,
         );
@@ -528,6 +534,7 @@ mod tests {
             &output,
             &txout(),
             Network::Bitcoin,
+            &HashSet::new(),
             9,
             None,
         );
@@ -545,6 +552,7 @@ mod tests {
             &output,
             &txout,
             Network::Bitcoin,
+            &HashSet::new(),
             0,
             Some(&multisig),
         )
@@ -561,6 +569,7 @@ mod tests {
             &output,
             &txout,
             Network::Bitcoin,
+            &HashSet::new(),
             0,
             Some(&different_multisig),
         )
@@ -584,6 +593,7 @@ mod tests {
             &output,
             &txout(),
             Network::Bitcoin,
+            &HashSet::new(),
             0,
             None,
         );

@@ -139,10 +139,15 @@ pub enum OutputKind {
 
 impl OutputKind {
     /// Construct an output kind from the derivation path.
+    ///
+    /// `spent_accounts` are the accounts the transaction spends from. Change
+    /// only returns to one of those: a change path in any other account is a
+    /// transfer to that account.
     pub fn from_derivation_path(
         path: &DerivationPath,
         expected_purpose: u32,
         network: Network,
+        spent_accounts: &HashSet<u32>,
         address: Address,
     ) -> Result<Self, Error> {
         let maybe_account_path =
@@ -160,14 +165,16 @@ impl OutputKind {
         }
 
         let is_change = account_path.is_change().unwrap_or(false);
-        Ok(if is_change {
-            OutputKind::Change(address)
-        } else {
-            OutputKind::Transfer {
-                address,
-                account: account_path.account,
-            }
-        })
+        Ok(
+            if is_change && spent_accounts.contains(&account_path.account) {
+                OutputKind::Change(address)
+            } else {
+                OutputKind::Transfer {
+                    address,
+                    account: account_path.account,
+                }
+            },
+        )
     }
 
     /// Returns true if the output kind is a self-send.
@@ -473,6 +480,8 @@ where
         return Err(Error::CantSign(fingerprints));
     }
 
+    // The single-sig accounts our inputs come from, where change may return.
+    let mut spent_accounts = HashSet::new();
     for (i, input) in psbt.inputs.iter().enumerate() {
         let Some(txin) = psbt.unsigned_tx.input.get(i) else {
             return Err(Error::MissingInput { index: i });
@@ -549,6 +558,7 @@ where
                 address,
             });
             descriptors.insert(p2tr::descriptor(secp, master_key, &source.1, network));
+            spent_accounts.extend(path_account(&source.1));
         } else if funding_utxo.script_pubkey.is_p2wpkh() {
             if input.bip32_derivation.len() != 1 {
                 return Err(Error::MultipleKeysNotExpected { index: i });
@@ -567,6 +577,7 @@ where
                 address,
             });
             descriptors.insert(p2wpkh::descriptor(secp, master_key, &source.1, network));
+            spent_accounts.extend(path_account(&source.1));
         } else if funding_utxo.script_pubkey.is_p2pkh() {
             if input.bip32_derivation.len() != 1 {
                 return Err(Error::MultipleKeysNotExpected { index: i });
@@ -585,6 +596,7 @@ where
                 address,
             });
             descriptors.insert(p2pkh::descriptor(secp, master_key, &source.1, network));
+            spent_accounts.extend(path_account(&source.1));
         } else if funding_utxo.script_pubkey.is_p2wsh() {
             if let Some(witness_script) = input.witness_script.as_ref() {
                 // Verify sha256(witness_script) matches the P2WSH scriptPubKey so
@@ -660,6 +672,7 @@ where
                     descriptors.insert(p2sh::p2shwpkh_descriptor(
                         secp, master_key, &source.1, network,
                     ));
+                    spent_accounts.extend(path_account(&source.1));
                 } else if redeem_script.is_p2wsh() {
                     if let Some(witness_script) = input.witness_script.as_ref() {
                         // Verify sha256(witness_script) matches the P2WSH redeem_script
@@ -792,6 +805,7 @@ where
             txout,
             network,
             is_internal,
+            &spent_accounts,
             i,
             registered_multisig,
         )?;
@@ -993,12 +1007,14 @@ fn funding_utxo<'a>(
 }
 
 /// Validate a PSBT output.
+#[allow(clippy::too_many_arguments)]
 fn validate_output<C>(
     secp: &Secp256k1<C>,
     output: &psbt::Output,
     txout: &TxOut,
     network: Network,
     is_internal: bool,
+    spent_accounts: &HashSet<u32>,
     index: usize,
     registered_multisig: Option<&MultiSigDetails>,
 ) -> Result<PsbtOutput, Error>
@@ -1022,15 +1038,23 @@ where
     }
 
     if txout.script_pubkey.is_p2tr() {
-        p2tr::validate_output(secp, output, txout, network, index)
+        p2tr::validate_output(secp, output, txout, network, spent_accounts, index)
     } else if txout.script_pubkey.is_p2wpkh() {
-        p2wpkh::validate_output(output, txout, network, index)
+        p2wpkh::validate_output(output, txout, network, spent_accounts, index)
     } else if txout.script_pubkey.is_p2wsh() {
         p2wsh::validate_output(secp, output, txout, network, index, registered_multisig)
     } else if txout.script_pubkey.is_p2pkh() {
-        p2pkh::validate_output(output, txout, network, index)
+        p2pkh::validate_output(output, txout, network, spent_accounts, index)
     } else if txout.script_pubkey.is_p2sh() {
-        p2sh::validate_output(secp, output, txout, network, index, registered_multisig)
+        p2sh::validate_output(
+            secp,
+            output,
+            txout,
+            network,
+            spent_accounts,
+            index,
+            registered_multisig,
+        )
     } else if txout.script_pubkey.is_p2pk() {
         // Don't even try to validate this, just error out if the PSBT contains
         // this output type.
@@ -1038,6 +1062,14 @@ where
     } else {
         Err(Error::UnknownOutputScript { index })
     }
+}
+
+/// The account of `path` when it is a standard BIP-0044 like path.
+fn path_account(path: &DerivationPath) -> Option<u32> {
+    NgAccountPath::parse(path)
+        .ok()
+        .flatten()
+        .map(|path| path.account)
 }
 
 pub(crate) fn derive_account_xpub<C>(
