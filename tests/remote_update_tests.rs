@@ -12,7 +12,11 @@ mod tests {
     use bdk_wallet::miniscript::descriptor::{DescriptorPublicKey, checksum::desc_checksum};
     use bdk_wallet::rusqlite::Connection;
     use ngwallet::account::{Descriptor as AccountDescriptor, NgAccount, RemoteUpdate};
-    use ngwallet::config::{AddressType, NgAccountBuilder, NgAccountConfig, NgDescriptor};
+    use ngwallet::config::{
+        AddressType, MultiSigDetails, NgAccountBackup, NgAccountBuilder, NgAccountConfig,
+        NgDescriptor,
+    };
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     const INTERNAL_DESCRIPTOR: &str = "wpkh(tprv8ZgxMBicQKsPeLx4U7UmbcYU5VhS4BRxv86o1gNqNqxEEJL47F9ZZhvBi1EVbKPmmFYnTEZ6uArarK6zZyrZf7mSyWZRAuNKQp4dHfxBdMM/84'/1'/0'/0/*)#gksznsj0";
@@ -669,5 +673,63 @@ mod tests {
 
         account.update(payload).unwrap_err();
         assert_eq!(account.config.read().unwrap().last_remote_sequence, 0);
+    }
+
+    /// A testnet 2-of-2, as created.
+    fn multisig() -> MultiSigDetails {
+        MultiSigDetails::from_config("Name: Multisig 2-of-2 Test
+Policy: 2 of 2
+Derivation: m/48'/1'/0'/2'
+Format: P2WSH
+
+AB88DE89: tpubDFUc8ddWCzA8kC195Zn6UitBcBGXbPbtjktU2dk2Deprnf6sR15GAyHLQKUjAPa3gqD74g7Eea3NSqkb9FfYRZzEm2MTbCtTDZAKSHezJwb
+662A42E4: tpubDFGqX4Ge633XixPNo4uF5h6sPkv32bwJrknDmmPGMq8Tn3Pu9QgWfk5hUiDe7gvv2eaFeaHXgjiZwKvnP3AhusoaWBK3qTv8cznyHxxGoSF")
+            .unwrap()
+            .0
+    }
+
+    fn config_with_multisig(multisig: MultiSigDetails) -> NgAccountConfig {
+        let mut config = base_config();
+        config.multisig = Some(multisig);
+        config
+    }
+
+    fn backup_json(config: NgAccountConfig) -> String {
+        serde_json::to_string(&NgAccountBackup {
+            ng_account_config: config,
+            xfp: String::new(),
+            public_descriptors: vec![],
+            last_used_index: vec![],
+            notes: HashMap::new(),
+            tags: HashMap::new(),
+            do_not_spend: HashMap::new(),
+        })
+        .unwrap()
+    }
+
+    /// A multisig no constructor would build (threshold above its key
+    /// count) is refused wherever it is read back: a remote update, a
+    /// stored config and a backup.
+    #[test]
+    fn multisig_failing_its_checks_is_refused_on_every_load_path() {
+        let mut invalid = multisig();
+        invalid.policy_threshold = 3;
+        let config = config_with_multisig(invalid);
+
+        assert!(NgAccountConfig::from_remote(config.clone().to_remote_update()).is_err());
+        assert!(serde_json::from_str::<NgAccountConfig>(&config.serialize()).is_err());
+        assert!(NgAccountBackup::deserialize(&backup_json(config)).is_err());
+    }
+
+    #[test]
+    fn valid_multisig_loads_on_every_load_path() {
+        let config = config_with_multisig(multisig());
+
+        let remote = NgAccountConfig::from_remote(config.clone().to_remote_update()).unwrap();
+        assert_eq!(remote.multisig, Some(multisig()));
+        let stored = serde_json::from_str::<NgAccountConfig>(&config.serialize()).unwrap();
+        assert_eq!(stored.multisig, Some(multisig()));
+        let backup = NgAccountBackup::deserialize(&backup_json(config)).unwrap();
+        assert_eq!(backup.ng_account_config.multisig, Some(multisig()));
     }
 }
