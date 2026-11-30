@@ -8,6 +8,7 @@ use bdk_wallet::bitcoin::secp256k1::{Secp256k1, Signing};
 use bdk_wallet::bitcoin::{Address, CompressedPublicKey, Network, TxOut};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 use bdk_wallet::template::Bip84Public;
+use std::collections::HashSet;
 
 /// Validate a Pay to Witness Public Key Hash (P2WPKH).
 ///
@@ -17,6 +18,7 @@ pub fn validate_output(
     output: &psbt::Output,
     txout: &TxOut,
     network: Network,
+    spent_accounts: &HashSet<u32>,
     index: usize,
 ) -> Result<PsbtOutput, Error> {
     if output.bip32_derivation.len() != 1 {
@@ -37,7 +39,7 @@ pub fn validate_output(
 
     Ok(PsbtOutput {
         amount: txout.value,
-        kind: OutputKind::from_derivation_path(&source.1, 84, network, address)?,
+        kind: OutputKind::from_derivation_path(&source.1, 84, network, spent_accounts, address)?,
     })
 }
 

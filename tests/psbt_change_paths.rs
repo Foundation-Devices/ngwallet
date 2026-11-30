@@ -135,6 +135,19 @@ fn change_on_the_spending_account_is_change() {
 }
 
 #[test]
+fn change_on_another_account_is_a_transfer_to_it() {
+    let details = validate_spend("m/84'/1'/0'/0/0", "m/84'/1'/7'/1/0");
+    assert!(
+        matches!(
+            details.outputs[1].kind,
+            OutputKind::Transfer { account: 7, .. }
+        ),
+        "{:?}",
+        details.outputs[1].kind
+    );
+}
+
+#[test]
 fn paths_no_account_scans_are_suspicious() {
     for path in ["m/84'/1'/0'/1/5/999/888", "m/84'/1'/0'/2/5"] {
         let details = validate_spend("m/84'/1'/0'/0/0", path);
