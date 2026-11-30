@@ -457,19 +457,10 @@ where
     });
 
     if !is_fingerprint_present {
-        let mut fingerprints = HashSet::<Fingerprint>::new();
-        for input in psbt.inputs.iter() {
-            for bip32_fingerprint in input.bip32_derivation.iter().map(|(_, (v, _))| v) {
-                fingerprints.insert(*bip32_fingerprint);
-            }
-
-            for tap_fingerprint in input.tap_key_origins.iter().map(|(_, (_, (v, _)))| v) {
-                fingerprints.insert(*tap_fingerprint);
-            }
-        }
-        return Err(Error::CantSign(fingerprints));
+        return Err(Error::CantSign(input_fingerprints(psbt)));
     }
 
+    let mut has_our_input = false;
     for (i, input) in psbt.inputs.iter().enumerate() {
         let Some(txin) = psbt.unsigned_tx.input.get(i) else {
             return Err(Error::MissingInput { index: i });
@@ -523,11 +514,18 @@ where
                     None => Ok(false),
                 })?;
 
-        let is_our_input = has_our_public_keys || has_our_x_only_public_keys;
+        // As for outputs, only the key map the funding script uses can make
+        // an input ours: a key of ours in the other map doesn't spend it.
+        let is_our_input = if funding_utxo.script_pubkey.is_p2tr() {
+            has_our_x_only_public_keys
+        } else {
+            has_our_public_keys
+        };
 
         if !is_our_input {
             continue;
         }
+        has_our_input = true;
 
         if funding_utxo.script_pubkey.is_p2tr() {
             // Only single-sig P2TR supported for now.
@@ -748,7 +746,18 @@ where
             } else {
                 return Err(Error::InvalidRedeemScript { index: i });
             }
+        } else {
+            // None of the checks above covers this script, so what would be
+            // signed for it can't be verified.
+            // TODO: Change to UnknownInputScript
+            return Err(Error::UnknownOutputScript { index: i });
         }
+    }
+
+    // The fingerprint check above also counts keys in the map an input's
+    // script doesn't use.
+    if !has_our_input {
+        return Err(Error::CantSign(input_fingerprints(psbt)));
     }
 
     let mut total_with_self_send = Amount::ZERO;
@@ -1035,6 +1044,18 @@ where
     } else {
         Err(Error::UnknownOutputScript { index })
     }
+}
+
+/// The fingerprints of every key the inputs list in either key map.
+fn input_fingerprints(psbt: &Psbt) -> HashSet<Fingerprint> {
+    psbt.inputs
+        .iter()
+        .flat_map(|input| {
+            let bip32 = input.bip32_derivation.values().map(|(v, _)| *v);
+            let tap = input.tap_key_origins.values().map(|(_, (v, _))| *v);
+            bip32.chain(tap)
+        })
+        .collect()
 }
 
 pub(crate) fn derive_account_xpub<C>(
