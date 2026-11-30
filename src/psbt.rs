@@ -171,10 +171,13 @@ impl OutputKind {
     }
 
     /// Returns true if the output kind is a self-send.
+    ///
+    /// A suspicious output pays one of our keys, but no account scans it, so
+    /// the funds leave the wallet as surely as an external payment does.
     pub fn is_self_send(&self) -> bool {
         match self {
-            OutputKind::Change(_) | OutputKind::Transfer { .. } | OutputKind::Suspicious(_) => true,
-            OutputKind::External(_) | OutputKind::OpReturn(_) => false,
+            OutputKind::Change(_) | OutputKind::Transfer { .. } => true,
+            OutputKind::External(_) | OutputKind::OpReturn(_) | OutputKind::Suspicious(_) => false,
         }
     }
 
