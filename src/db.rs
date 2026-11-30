@@ -197,15 +197,12 @@ impl MetaStorage for RedbMetaStorage {
 
     fn get_config(&self) -> Result<Option<NgAccountConfig>> {
         let read_txn = self.db.begin_read()?;
-        match read_txn.open_table(ACCOUNT_CONFIG) {
-            Ok(table) => match table.get("config") {
-                Ok(v) => {
-                    let config: NgAccountConfig = serde_json::from_str(v.unwrap().value()).unwrap();
-                    Ok(Some(config))
-                }
-                Err(e) => Err(anyhow::anyhow!(e.to_string())),
-            },
-            Err(e) => Err(anyhow::anyhow!(e.to_string())),
+        let table = read_txn.open_table(ACCOUNT_CONFIG)?;
+        match table.get("config")? {
+            Some(value) => serde_json::from_str(value.value())
+                .map(Some)
+                .with_context(|| "Failed to parse account config"),
+            None => Ok(None),
         }
     }
 
@@ -250,5 +247,24 @@ impl MetaStorage for RedbMetaStorage {
 
     fn persist(&self) -> Result<bool> {
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redb::backends::InMemoryBackend;
+
+    fn memory_db() -> Database {
+        Builder::new()
+            .create_with_backend(InMemoryBackend::new())
+            .unwrap()
+    }
+
+    #[test]
+    fn unreadable_stored_config_is_an_error() {
+        let storage = RedbMetaStorage::from_db(memory_db());
+        storage.set_config("not an account config").unwrap();
+        assert!(storage.get_config().is_err());
     }
 }
