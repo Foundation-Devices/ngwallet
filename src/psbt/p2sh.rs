@@ -245,7 +245,11 @@ pub(crate) fn multisig_descriptor_keys(
                     subpath_fingerprint == global_fingerprint
                         && subpath.as_ref().starts_with(global_path.as_ref())
                 })
-                .max_by_key(|(_, (_, global_path))| global_path.as_ref().len())
+                .max_by_key(|(_, (_, global_path))| {
+                    let depth = global_path.len();
+                    // A branch or address xpub cannot reconstruct both keychains.
+                    (subpath.len() - depth >= 2, depth)
+                })
                 .map(|(xpub, source)| (xpub, source, subpath))
                 .ok_or_else(|| Error::MissingGlobalXpub(subpath.clone()))
         });

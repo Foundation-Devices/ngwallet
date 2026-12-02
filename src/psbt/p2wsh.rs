@@ -96,7 +96,7 @@ mod tests {
     fn discovered_and_expected(
         origin: &str,
         fixed: [&[u32]; 3],
-        with_master_xpubs: bool,
+        extra_xpub_depths: &[usize],
     ) -> ([ExtendedDescriptor; 2], [ExtendedDescriptor; 2]) {
         let secp = Secp256k1::new();
         let origin = DerivationPath::from_str(origin).unwrap();
@@ -109,12 +109,6 @@ mod tests {
             let fingerprint = master.fingerprint(&secp);
             let xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &origin).unwrap());
             global_xpubs.insert(xpub, (fingerprint, origin.clone()));
-            if with_master_xpubs {
-                global_xpubs.insert(
-                    Xpub::from_priv(&secp, &master),
-                    (fingerprint, DerivationPath::master()),
-                );
-            }
 
             let key_path = origin
                 .extend(
@@ -129,6 +123,11 @@ mod tests {
                         index: ADDRESS_INDEX,
                     },
                 ]);
+            for &depth in extra_xpub_depths {
+                let path = DerivationPath::from(key_path.as_ref()[..depth].to_vec());
+                let xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap());
+                global_xpubs.insert(xpub, (fingerprint, path));
+            }
             let public_key =
                 Xpub::from_priv(&secp, &master.derive_priv(&secp, &key_path).unwrap()).public_key;
             derivations.insert(public_key, (fingerprint, key_path));
@@ -173,17 +172,23 @@ mod tests {
     /// BIP174 places each global xpub at its last hardened step, above BIP45 cosigner indexes.
     #[test]
     fn descriptor_keeps_fixed_steps_below_global_xpub() {
-        let (discovered, expected) = discovered_and_expected("m/45'", [&[0], &[1], &[2]], false);
+        let (discovered, expected) = discovered_and_expected("m/45'", [&[0], &[1], &[2]], &[]);
         assert_same_scripts(&discovered, &expected);
     }
 
     /// Master xpubs also prefix every key path, so the deepest global xpub must win.
     #[test]
     fn descriptor_prefers_deepest_global_xpub() {
-        let (discovered, expected) = discovered_and_expected("m/48'/0'/0'/2'", [&[]; 3], true);
+        let (discovered, expected) = discovered_and_expected("m/48'/0'/0'/2'", [&[]; 3], &[0]);
         assert_same_scripts(&discovered, &expected);
 
-        let (discovered, expected) = discovered_and_expected("m/45'", [&[0], &[1], &[2]], true);
+        let (discovered, expected) = discovered_and_expected("m/45'", [&[0], &[1], &[2]], &[0]);
+        assert_same_scripts(&discovered, &expected);
+    }
+
+    #[test]
+    fn descriptor_prefers_account_xpub_over_branch_xpub() {
+        let (discovered, expected) = discovered_and_expected("m/48'/0'/0'/2'", [&[]; 3], &[5]);
         assert_same_scripts(&discovered, &expected);
     }
 

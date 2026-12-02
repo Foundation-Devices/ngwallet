@@ -71,7 +71,12 @@ fn initialize(db: &Database) -> Result<()> {
     let version = {
         let read_txn = db.begin_read()?;
         match read_txn.open_table(SCHEMA_TABLE) {
-            Ok(table) => table.get(SCHEMA_VERSION_KEY)?.map(|v| v.value()),
+            Ok(table) => Some(
+                table
+                    .get(SCHEMA_VERSION_KEY)?
+                    .context("Missing account metadata schema version")?
+                    .value(),
+            ),
             Err(TableError::TableDoesNotExist(_)) => None,
             Err(e) => return Err(e.into()),
         }
@@ -263,6 +268,7 @@ impl MetaStorage for RedbMetaStorage {
 mod tests {
     use super::*;
     use redb::backends::InMemoryBackend;
+    use std::{fs, time::SystemTime};
 
     fn memory_db() -> Database {
         Builder::new()
@@ -302,24 +308,48 @@ mod tests {
     }
 
     #[test]
-    fn unversioned_database_is_migrated_and_keeps_its_data() {
-        let db = memory_db();
+    fn unversioned_account_file_is_migrated_and_keeps_its_data() {
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ngwallet-meta-{}-{timestamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
         {
             // Written before the schema was versioned: only the tables that were used.
+            let db = Builder::new().create(dir.join("account.meta")).unwrap();
             let write_txn = db.begin_write().unwrap();
             write_txn
                 .open_table(DO_NOT_SPEND_TABLE)
                 .unwrap()
                 .insert("txid:0", true)
                 .unwrap();
+            write_txn
+                .open_table(NOTE_TABLE)
+                .unwrap()
+                .insert("txid", "Savings")
+                .unwrap();
             write_txn.commit().unwrap();
         }
 
-        let storage = RedbMetaStorage::from_db(db).unwrap();
+        let path = dir.to_str().unwrap().to_owned();
+        let storage = RedbMetaStorage::from_file(Some(path.clone())).unwrap();
 
         assert_eq!(schema_version(&storage.db), Some(SCHEMA_VERSION));
         assert!(storage.get_do_not_spend("txid:0").unwrap());
+        assert_eq!(
+            storage.get_note("txid").unwrap().as_deref(),
+            Some("Savings")
+        );
         assert!(storage.list_tags().unwrap().is_empty());
+        drop(storage);
+
+        let reopened = RedbMetaStorage::from_file(Some(path)).unwrap();
+        assert_eq!(schema_version(&reopened.db), Some(SCHEMA_VERSION));
+        assert!(reopened.get_do_not_spend("txid:0").unwrap());
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -342,6 +372,25 @@ mod tests {
         let error = RedbMetaStorage::from_db(storage.db).unwrap_err();
 
         assert!(format!("{error:?}").contains("do_not_spend"), "{error:?}");
+    }
+
+    #[test]
+    fn missing_schema_version_fails_to_open() {
+        let storage = RedbMetaStorage::from_db(memory_db()).unwrap();
+        let write_txn = storage.db.begin_write().unwrap();
+        assert!(
+            write_txn
+                .open_table(SCHEMA_TABLE)
+                .unwrap()
+                .remove(SCHEMA_VERSION_KEY)
+                .unwrap()
+                .is_some()
+        );
+        write_txn.commit().unwrap();
+        delete_do_not_spend_table(&storage.db);
+
+        let error = RedbMetaStorage::from_db(storage.db).unwrap_err();
+        assert!(format!("{error:#}").contains("Missing account metadata schema version"));
     }
 
     #[test]
