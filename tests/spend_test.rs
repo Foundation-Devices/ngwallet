@@ -723,7 +723,7 @@ mod spend_tests {
         assert_eq!(transaction.get_change_tag(), params.tag);
     }
 
-    // The fixture funds two outputs: 76,000 and 25,000 sats. Coins excluded
+    // The ENV-3208 fixture funds two outputs of 76,000 and 25,000 sats. Coins excluded
     // by a lock or by an explicit selection must not shrink the eligible
     // balance a second time, or a fixed amount can turn into a sweep.
     const RECIPIENT: &str = "tb1pspfcrvz538vvj9f9gfkd85nu5ty98zw9y5e302kha6zurv6vg07s8z7a8w";

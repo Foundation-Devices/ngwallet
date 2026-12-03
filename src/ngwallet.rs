@@ -4,9 +4,9 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use bdk_core::TxUpdate;
 use bdk_wallet::bitcoin::{Address, Amount, Network, Psbt, Transaction};
 use bdk_wallet::chain::ChainPosition::{Confirmed, Unconfirmed};
+use bdk_wallet::chain::TxUpdate;
 use bdk_wallet::chain::local_chain::CannotConnectError;
 #[cfg(feature = "envoy")]
 use bdk_wallet::chain::spk_client::{FullScanRequest, FullScanResponse, SyncRequest, SyncResponse};
@@ -418,8 +418,8 @@ impl<P: WalletPersister> NgWallet<P> {
             std::thread::current().name(),
             std::thread::current().id()
         );
-        let update = bdk_client.sync(request, BATCH_SIZE, false)?;
-        Ok(update)
+        let update = bdk_client.sync(crate::electrum::sync_request(request)?, BATCH_SIZE, false)?;
+        crate::electrum::sync_response(update)
     }
 
     #[cfg(feature = "envoy")]
@@ -432,8 +432,13 @@ impl<P: WalletPersister> NgWallet<P> {
     ) -> Result<FullScanResponse<KeychainKind>> {
         let stop_gap = stop_gap.unwrap_or(DEFAULT_STOP_GAP);
         let client = utils::build_electrum_client(electrum_server, socks_proxy, validate_domain)?;
-        let update = client.full_scan(request, stop_gap, BATCH_SIZE, true)?;
-        Ok(update)
+        let update = client.full_scan(
+            crate::electrum::full_scan_request(request)?,
+            stop_gap,
+            BATCH_SIZE,
+            true,
+        )?;
+        crate::electrum::full_scan_response(update)
     }
 
     #[cfg(feature = "envoy")]

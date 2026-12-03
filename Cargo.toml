@@ -5,8 +5,9 @@ edition = "2024"
 
 [dependencies]
 bdk_wallet = { git = "https://github.com/Foundation-Devices/bdk_wallet", rev = "d6ac65fa180f526de21f9c1333572b6e7c10171d", features = ["keys-bip39","test-utils"] }
-bdk_core = { git = "https://github.com/Foundation-Devices/bdk-1", rev = "aa0cad567e9fa3553e5649b3a682f8dfad930946" }
-bdk_electrum = { git = "https://github.com/Foundation-Devices/bdk-1", rev = "aa0cad567e9fa3553e5649b3a682f8dfad930946", optional = true,default-features = false,features = ["use-rustls-ring"] }
+# BDK release chain-0.23.2 pairs bdk_core 0.6.2 with bdk_electrum 0.23.2 and keeps Envoy on electrum-client 0.24.
+bdk_core = { git = "https://github.com/bitcoindevkit/bdk", tag = "chain-0.23.2" }
+bdk_electrum = { git = "https://github.com/bitcoindevkit/bdk", tag = "chain-0.23.2", optional = true,default-features = false,features = ["use-rustls-ring"] }
 anyhow = "1.0.97"
 redb = "2.4.0"
 serde = { version = "1.0", features = ["derive"] }
