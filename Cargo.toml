@@ -5,8 +5,9 @@ edition = "2024"
 
 [dependencies]
 bdk_wallet = { git = "https://github.com/Foundation-Devices/bdk_wallet", rev = "d6ac65fa180f526de21f9c1333572b6e7c10171d", features = ["keys-bip39","test-utils"] }
-bdk_core = { git = "https://github.com/Foundation-Devices/bdk-1", rev = "aa0cad567e9fa3553e5649b3a682f8dfad930946" }
-bdk_electrum = { git = "https://github.com/Foundation-Devices/bdk-1", rev = "aa0cad567e9fa3553e5649b3a682f8dfad930946", optional = true,default-features = false,features = ["use-rustls-ring"] }
+# BDK release chain-0.23.2 pairs bdk_core 0.6.2 with bdk_electrum 0.23.2 and keeps Envoy on electrum-client 0.24.
+bdk_core = { git = "https://github.com/bitcoindevkit/bdk", tag = "chain-0.23.2" }
+bdk_electrum = { git = "https://github.com/bitcoindevkit/bdk", tag = "chain-0.23.2", optional = true,default-features = false,features = ["use-rustls-ring"] }
 anyhow = "1.0.97"
 redb = "2.4.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -21,7 +22,7 @@ thiserror = "2.0"
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 bitcoin = { version = "0.32", features = ["secp-recovery"], default-features = false }
 bip322 = "0.0.12"
-foundation-urtypes = { git = "https://github.com/Foundation-Devices/foundation-rs.git", tag = "0.6.2", default-features = false, features = ["alloc"] }
+foundation-urtypes = { git = "https://github.com/Foundation-Devices/foundation-rs.git", tag = "0.6.4", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 minicbor = { version = "0.24", features = ["alloc"] }
@@ -29,7 +30,7 @@ minicbor = { version = "0.24", features = ["alloc"] }
 # crypto-output CBOR encoder/decoder tests); keep it out of the
 # production dep graph.
 # Keep this tag aligned with foundation-urtypes so their arena types match.
-foundation-arena = { git = "https://github.com/Foundation-Devices/foundation-rs.git", tag = "0.6.2" }
+foundation-arena = { git = "https://github.com/Foundation-Devices/foundation-rs.git", tag = "0.6.4" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

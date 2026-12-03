@@ -1,0 +1,6 @@
+[advisories]
+# Remove this exception when bdk_wallet's bdk_chain uses rusqlite 0.41 or later (ENV-3534).
+ignore = [
+    # Envoy uses the bundled SQLite from rusqlite 0.31 through the pinned bdk_wallet.
+    "RUSTSEC-2026-0459",
+]

@@ -15,6 +15,8 @@ pub use redb;
 pub mod bip32;
 pub mod bip39;
 pub mod db;
+#[cfg(feature = "envoy")]
+mod electrum;
 pub mod sign_message;
 pub mod utils;
 

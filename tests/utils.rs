@@ -1,11 +1,9 @@
 #[allow(dead_code)]
 #[cfg(feature = "envoy")]
 pub mod tests_util {
-    use bdk_electrum::bdk_core::bitcoin::{
-        Address, Amount, BlockHash, FeeRate, Network, Transaction, TxOut,
-    };
-    use bdk_electrum::bdk_core::{BlockId, ConfirmationBlockTime};
     use bdk_wallet::bitcoin::hashes::Hash;
+    use bdk_wallet::bitcoin::{Address, Amount, BlockHash, FeeRate, Network, Transaction, TxOut};
+    use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
     use bdk_wallet::rusqlite::Connection;
     use bdk_wallet::test_utils::{insert_seen_at, new_tx};
     use bdk_wallet::{KeychainKind, WalletPersister};
