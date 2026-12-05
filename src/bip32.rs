@@ -70,6 +70,13 @@ impl NgAccountPath {
             None
         };
 
+        // The change level only picks the receive (0) or change (1) chain, and
+        // the path ends at the address index. No account scans any other key,
+        // so such a path is not a standard one.
+        if change.is_some_and(|change| change > 1) || iter.next().is_some() {
+            return Ok(None);
+        }
+
         Ok(Some(Self {
             purpose,
             coin_type,
@@ -249,5 +256,17 @@ mod tests {
             .unwrap();
         assert!(account.matches(49, Network::Bitcoin));
         assert!(!account.matches(49, Network::Testnet4));
+    }
+
+    #[test]
+    fn path_past_the_address_index_is_not_standard() {
+        let path = DerivationPath::from_str("m/84'/0'/0'/1/5/999/888").unwrap();
+        assert_eq!(NgAccountPath::parse(path), Ok(None));
+    }
+
+    #[test]
+    fn change_level_other_than_0_or_1_is_not_standard() {
+        let path = DerivationPath::from_str("m/84'/0'/0'/2/5").unwrap();
+        assert_eq!(NgAccountPath::parse(path), Ok(None));
     }
 }

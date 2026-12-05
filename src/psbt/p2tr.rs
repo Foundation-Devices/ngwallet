@@ -8,6 +8,7 @@ use bdk_wallet::bitcoin::secp256k1::{Secp256k1, Signing, Verification};
 use bdk_wallet::bitcoin::{Address, Network, TxOut};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 use bdk_wallet::template::Bip86Public;
+use std::collections::HashSet;
 
 /// Validate a Pay to Taproot (P2TR) output.
 ///
@@ -19,6 +20,7 @@ pub fn validate_output<C>(
     output: &psbt::Output,
     txout: &TxOut,
     network: Network,
+    spent_accounts: &HashSet<u32>,
     index: usize,
 ) -> Result<PsbtOutput, Error>
 where
@@ -41,7 +43,7 @@ where
 
     Ok(PsbtOutput {
         amount: txout.value,
-        kind: OutputKind::from_derivation_path(&source.1, 86, network, address)?,
+        kind: OutputKind::from_derivation_path(&source.1, 86, network, spent_accounts, address)?,
     })
 }
 
