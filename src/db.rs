@@ -2,7 +2,10 @@ use crate::config::{AddressType, NgAccountConfig};
 use crate::store::MetaStorage;
 use anyhow::{Context, Result};
 use bdk_wallet::KeychainKind;
-use redb::{Builder, Database, ReadableTable, TableDefinition, TableError};
+use redb::{
+    Builder, Database, Key, ReadTransaction, ReadableTable, TableDefinition, TableError,
+    TableHandle, Value, WriteTransaction,
+};
 
 const FEE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("fees");
 
@@ -44,10 +47,7 @@ pub struct RedbMetaStorage {
 impl RedbMetaStorage {
     pub fn from_file(path: Option<String>) -> anyhow::Result<Self> {
         let db = {
-            let file_path = path
-                .clone()
-                .map(|p| format!("{p}/account.meta"))
-                .unwrap_or("account.meta".to_string());
+            let file_path = meta_file_path(path);
             Builder::new()
                 .create(file_path)
                 .with_context(|| "Failed to create redb database")?
@@ -60,6 +60,80 @@ impl RedbMetaStorage {
         initialize(&db).with_context(|| "Account metadata is damaged or unsupported")?;
         Ok(Self { db })
     }
+
+    /// Moves the metadata in `path` to a fresh file, with `config` as the
+    /// account config. Updating a value in place leaves the old bytes in pages
+    /// redb has freed but not yet reused; a fresh file holds only live data.
+    pub(crate) fn rewrite_file(path: Option<String>, config: &str) -> Result<()> {
+        let file_path = meta_file_path(path);
+        let new_path = format!("{file_path}.new");
+        // A leftover from an interrupted rewrite holds nothing the live file lacks.
+        let _ = std::fs::remove_file(&new_path);
+        {
+            let old = Database::open(&file_path)?;
+            let read_txn = old.begin_read()?;
+            // Only these tables are copied, so refuse rather than drop another.
+            let known = [
+                FEE_TABLE.name().to_string(),
+                NOTE_TABLE.name().to_string(),
+                TAG_TABLE.name().to_string(),
+                TAGS_LIST.name().to_string(),
+                DO_NOT_SPEND_TABLE.name().to_string(),
+                ACCOUNT_CONFIG.name().to_string(),
+                LAST_VERIFIED_ADDRESS_TABLE.name().to_string(),
+                SCHEMA_TABLE.name().to_string(),
+            ];
+            if let Some(table) = read_txn
+                .list_tables()?
+                .find(|table| !known.iter().any(|name| name == table.name()))
+            {
+                anyhow::bail!("Unknown metadata table {}", table.name());
+            }
+            if read_txn.list_multimap_tables()?.next().is_some() {
+                anyhow::bail!("Unexpected multimap metadata table");
+            }
+
+            let new = Builder::new().create(&new_path)?;
+            let write_txn = new.begin_write()?;
+            copy_table(&read_txn, &write_txn, FEE_TABLE)?;
+            copy_table(&read_txn, &write_txn, NOTE_TABLE)?;
+            copy_table(&read_txn, &write_txn, TAG_TABLE)?;
+            copy_table(&read_txn, &write_txn, TAGS_LIST)?;
+            copy_table(&read_txn, &write_txn, DO_NOT_SPEND_TABLE)?;
+            copy_table(&read_txn, &write_txn, LAST_VERIFIED_ADDRESS_TABLE)?;
+            copy_table(&read_txn, &write_txn, SCHEMA_TABLE)?;
+            write_txn
+                .open_table(ACCOUNT_CONFIG)?
+                .insert("config", config)?;
+            write_txn.commit()?;
+        }
+        std::fs::rename(&new_path, &file_path)?;
+        Ok(())
+    }
+}
+
+fn meta_file_path(path: Option<String>) -> String {
+    path.map(|p| format!("{p}/account.meta"))
+        .unwrap_or("account.meta".to_string())
+}
+
+/// Copies every entry of `table`, if it exists, from `from` into `to`.
+fn copy_table<K: Key + 'static, V: Value + 'static>(
+    from: &ReadTransaction,
+    to: &WriteTransaction,
+    table: TableDefinition<K, V>,
+) -> Result<()> {
+    let source = match from.open_table(table) {
+        Ok(source) => source,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut target = to.open_table(table)?;
+    for entry in source.iter()? {
+        let (key, value) = entry?;
+        target.insert(key.value(), value.value())?;
+    }
+    Ok(())
 }
 
 /// Creates every table up front and records the schema version, so a table that
@@ -348,6 +422,36 @@ mod tests {
         let reopened = RedbMetaStorage::from_file(Some(path)).unwrap();
         assert_eq!(schema_version(&reopened.db), Some(SCHEMA_VERSION));
         assert!(reopened.get_do_not_spend("txid:0").unwrap());
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rewrite_file_keeps_the_schema_and_every_table() {
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ngwallet-rewrite-{}-{timestamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.to_str().unwrap().to_owned();
+        let storage = RedbMetaStorage::from_file(Some(path.clone())).unwrap();
+        storage.set_do_not_spend("txid:0", true).unwrap();
+        storage.set_note("txid", "Savings").unwrap();
+        drop(storage);
+
+        RedbMetaStorage::rewrite_file(Some(path.clone()), "new config").unwrap();
+
+        let reopened = RedbMetaStorage::from_file(Some(path)).unwrap();
+        assert_eq!(schema_version(&reopened.db), Some(SCHEMA_VERSION));
+        assert!(reopened.get_do_not_spend("txid:0").unwrap());
+        assert_eq!(
+            reopened.get_note("txid").unwrap().as_deref(),
+            Some("Savings")
+        );
         drop(reopened);
         fs::remove_dir_all(dir).unwrap();
     }
