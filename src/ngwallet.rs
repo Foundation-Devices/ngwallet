@@ -32,7 +32,11 @@ use crate::utils;
 #[derive(Debug)]
 pub struct PsbtInfo {
     pub outputs: Vec<PsbtOutputInfo>,
-    pub fee: u64,
+    /// The fee in satoshis, or `None` when the wallet can't work it out: an
+    /// input spends an output the wallet doesn't know, or the outputs add up
+    /// to more than the inputs. The amounts a PSBT claims for its own inputs
+    /// are not trusted, so a fee that would rest on them is unknown.
+    pub fee: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -591,7 +595,6 @@ impl<P: WalletPersister> NgWallet<P> {
         let tx = psbt.unsigned_tx;
         let wallet = self.bdk_wallet.lock().unwrap();
         let mut outputs = Vec::new();
-        let mut fee = 0;
 
         for (vout, output) in tx.output.iter().enumerate() {
             let address = Address::from_script(&output.script_pubkey, wallet.network())
@@ -621,9 +624,9 @@ impl<P: WalletPersister> NgWallet<P> {
             });
         }
 
-        if let Ok(fee_amount) = wallet.calculate_fee(&tx) {
-            fee = fee_amount.to_sat();
-        }
+        // calculate_fee reads previous outputs from the wallet's own graph and
+        // fails when one is missing, for example on an input from another wallet.
+        let fee = wallet.calculate_fee(&tx).ok().map(|fee| fee.to_sat());
 
         Ok(PsbtInfo { outputs, fee })
     }
