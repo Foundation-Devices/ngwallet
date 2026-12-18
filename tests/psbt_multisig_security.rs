@@ -509,3 +509,98 @@ fn mismatched_output_paths_are_external() {
         );
     }
 }
+
+/// One of the device's (seed 1) single-sig keys.
+fn device_key(path: &str) -> (SecpPublicKey, Fingerprint, DerivationPath) {
+    let secp = Secp256k1::new();
+    let path = DerivationPath::from_str(path).unwrap();
+    let key = xpub_at(&secp, &master(1), &path).public_key;
+    (key, master(1).fingerprint(&secp), path)
+}
+
+/// Change sent to one of the device's single-sig change keys leaves the
+/// multisig, so it is a payment, not change.
+#[test]
+fn single_sig_change_to_our_key_is_external() {
+    let secp = Secp256k1::new();
+    for format in FORMATS {
+        // P2WPKH
+        let (mut psbt, details) = honest_psbt(format);
+        let (key, fp, path) = device_key("m/84'/1'/0'/1/0");
+        psbt.unsigned_tx.output[0].script_pubkey =
+            Address::p2wpkh(&CompressedPublicKey(key), NETWORK).script_pubkey();
+        psbt.outputs[0] = psbt::Output::default();
+        psbt.outputs[0].bip32_derivation.insert(key, (fp, path));
+        assert_external_and_counted(&details, &psbt);
+
+        // P2SH-P2WPKH
+        let (mut psbt, details) = honest_psbt(format);
+        let (key, fp, path) = device_key("m/49'/1'/0'/1/0");
+        let redeem_script = ScriptBuf::new_p2wpkh(&CompressedPublicKey(key).wpubkey_hash());
+        psbt.unsigned_tx.output[0].script_pubkey =
+            ScriptBuf::new_p2sh(&redeem_script.script_hash());
+        psbt.outputs[0] = psbt::Output {
+            redeem_script: Some(redeem_script),
+            ..Default::default()
+        };
+        psbt.outputs[0].bip32_derivation.insert(key, (fp, path));
+        assert_external_and_counted(&details, &psbt);
+
+        // P2TR
+        let (mut psbt, details) = honest_psbt(format);
+        let (key, fp, path) = device_key("m/86'/1'/0'/1/0");
+        let x_only = key.x_only_public_key().0;
+        psbt.unsigned_tx.output[0].script_pubkey =
+            Address::p2tr(&secp, x_only, None, NETWORK).script_pubkey();
+        psbt.outputs[0] = psbt::Output {
+            tap_internal_key: Some(x_only),
+            ..Default::default()
+        };
+        psbt.outputs[0]
+            .tap_key_origins
+            .insert(x_only, (vec![], (fp, path)));
+        assert_external_and_counted(&details, &psbt);
+    }
+}
+
+/// A single-sig coin of the device's next to the multisig input: validating
+/// the multisig spend must not let it be signed too.
+#[test]
+fn single_sig_input_of_ours_is_rejected() {
+    for format in FORMATS {
+        let (mut psbt, details) = honest_psbt(format);
+        let (key, fp, path) = device_key("m/84'/1'/0'/0/0");
+        let funding_out = TxOut {
+            value: Amount::from_sat(INPUT_SATS),
+            script_pubkey: Address::p2wpkh(&CompressedPublicKey(key), NETWORK).script_pubkey(),
+        };
+        let funding_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![funding_out.clone()],
+        };
+        let mut input = psbt::Input {
+            non_witness_utxo: Some(funding_tx.clone()),
+            witness_utxo: Some(funding_out),
+            ..Default::default()
+        };
+        input.bip32_derivation.insert(key, (fp, path));
+        psbt.unsigned_tx.input.push(TxIn {
+            previous_output: OutPoint {
+                txid: funding_tx.compute_txid(),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        });
+        psbt.inputs.push(input);
+
+        let result = validate_with(&details, &psbt);
+        assert!(
+            matches!(result, Err(Error::FraudulentInput { index: 1 })),
+            "format {format:?}: {result:?}"
+        );
+    }
+}
