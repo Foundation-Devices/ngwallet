@@ -102,6 +102,33 @@ pub mod tests_util {
         fill_with_unconfirmed(&account.get_coordinator_wallet());
     }
 
+    pub fn add_coins<P: WalletPersister>(ngwallet: &NgWallet<P>, amounts: &[u64]) {
+        let mut wallet = ngwallet.bdk_wallet.lock().unwrap();
+        let receive_address = wallet.next_unused_address(KeychainKind::External).address;
+        let tx = Transaction {
+            output: amounts
+                .iter()
+                .map(|amount| TxOut {
+                    value: Amount::from_sat(*amount),
+                    script_pubkey: receive_address.script_pubkey(),
+                })
+                .collect(),
+            ..new_tx(1)
+        };
+        bdk_wallet::test_utils::insert_tx(&mut wallet, tx.clone());
+        bdk_wallet::test_utils::insert_anchor(
+            &mut wallet,
+            tx.compute_txid(),
+            ConfirmationBlockTime {
+                block_id: BlockId {
+                    height: 1_000,
+                    hash: BlockHash::all_zeros(),
+                },
+                confirmation_time: 100,
+            },
+        );
+    }
+
     pub fn add_funds_wallet_with_one_confirmation<P: WalletPersister>(account: &mut NgAccount<P>) {
         for (index, ngwallet) in account.wallets.read().unwrap().iter().enumerate() {
             fill_with_one_confirmation(index, &ngwallet)
