@@ -4,15 +4,21 @@ use anyhow::{Context, Result};
 use bdk_core::bitcoin::Sequence;
 use bdk_wallet::bitcoin::psbt::ExtractTxError;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
+use bdk_wallet::bitcoin::secp256k1::rand::RngCore;
 use bdk_wallet::bitcoin::{
-    Address, Amount, FeeRate, Psbt, ScriptBuf, Transaction, TxIn, Txid, Weight, psbt,
+    Address, Amount, FeeRate, OutPoint, Psbt, Script, ScriptBuf, Transaction, TxIn, Txid, Weight,
+    psbt,
 };
-use bdk_wallet::coin_selection::InsufficientFunds;
+use bdk_wallet::coin_selection::{
+    CoinSelectionAlgorithm, CoinSelectionResult, DefaultCoinSelectionAlgorithm, InsufficientFunds,
+};
 use bdk_wallet::error::CreateTxError;
 use bdk_wallet::error::CreateTxError::CoinSelection;
 use bdk_wallet::miniscript::psbt::PsbtExt;
 use bdk_wallet::psbt::PsbtUtils;
-use bdk_wallet::{KeychainKind, PersistedWallet, SignOptions, TxOrdering, WalletPersister};
+use bdk_wallet::{
+    KeychainKind, PersistedWallet, SignOptions, TxOrdering, WalletPersister, WeightedUtxo,
+};
 use core::fmt;
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -63,6 +69,70 @@ pub struct TransactionParams {
     pub do_not_spend_change: bool,
 }
 
+/// BDK's default coin selection, offering the given other-wallet coins only when the coordinator
+/// wallet's coins can't fund the transaction, and only those worth more than their input fee.
+#[derive(Debug)]
+pub(crate) struct CoordinatorCoinsFirst {
+    other_wallet_coins: HashSet<OutPoint>,
+}
+
+impl CoordinatorCoinsFirst {
+    pub(crate) fn new(other_wallet_coins: HashSet<OutPoint>) -> Self {
+        Self { other_wallet_coins }
+    }
+}
+
+impl CoinSelectionAlgorithm for CoordinatorCoinsFirst {
+    fn coin_select<R: RngCore>(
+        &self,
+        required_utxos: Vec<WeightedUtxo>,
+        optional_utxos: Vec<WeightedUtxo>,
+        fee_rate: FeeRate,
+        target_amount: Amount,
+        drain_script: &Script,
+        rand: &mut R,
+    ) -> Result<CoinSelectionResult, InsufficientFunds> {
+        let (other_wallet_coins, required_utxos): (Vec<_>, Vec<_>) = required_utxos
+            .into_iter()
+            .partition(|utxo| self.other_wallet_coins.contains(&utxo.utxo.outpoint()));
+        let mut select = |required: Vec<WeightedUtxo>, optional: Vec<WeightedUtxo>| {
+            DefaultCoinSelectionAlgorithm::default().coin_select(
+                required,
+                optional,
+                fee_rate,
+                target_amount,
+                drain_script,
+                rand,
+            )
+        };
+        if other_wallet_coins.is_empty() {
+            return select(required_utxos, optional_utxos);
+        }
+        if let Ok(selection) = select(required_utxos.clone(), optional_utxos.clone()) {
+            return Ok(selection);
+        }
+        // BDK's random fallback still draws coins that cost more to spend than they hold.
+        let economic_other_wallet_coins = other_wallet_coins.iter().filter(|utxo| {
+            let input_weight = TxIn::default().segwit_weight() + utxo.satisfaction_weight;
+            utxo.utxo.txout().value > fee_rate * input_weight
+        });
+        let with_other_wallet_coins = optional_utxos
+            .iter()
+            .chain(economic_other_wallet_coins)
+            .cloned()
+            .collect();
+        if let Ok(selection) = select(required_utxos.clone(), with_other_wallet_coins) {
+            return Ok(selection);
+        }
+        // The max-fee searches read `available` from this error, so it must count every coin.
+        let every_coin = required_utxos
+            .into_iter()
+            .chain(other_wallet_coins)
+            .collect();
+        select(every_coin, optional_utxos)
+    }
+}
+
 #[derive(Debug)]
 pub enum TransactionComposeError {
     CreateTxError(CreateTxError),
@@ -103,6 +173,7 @@ impl<P: WalletPersister> NgAccount<P> {
         let address = param.address;
         let default_fee = param.fee_rate;
         let selected_outputs = param.selected_outputs;
+        let explicit_selection = !selected_outputs.is_empty();
         let amount = param.amount;
 
         let address = Address::from_str(&address)
@@ -183,6 +254,7 @@ impl<P: WalletPersister> NgAccount<P> {
                 None,
                 receive_amount,
                 false,
+                explicit_selection,
             );
 
             match psbt {
@@ -286,6 +358,7 @@ impl<P: WalletPersister> NgAccount<P> {
             Some(default_fee_rate),
             amount,
             amount == spendable_balance,
+            explicit_selection,
         );
 
         match psbt {
@@ -316,6 +389,7 @@ impl<P: WalletPersister> NgAccount<P> {
         let amount = params.amount;
         let fee_rate = params.fee_rate;
         let selected_outputs = params.selected_outputs;
+        let explicit_selection = !selected_outputs.is_empty();
 
         //get current utxo set and balance
         let utxos = self
@@ -373,6 +447,7 @@ impl<P: WalletPersister> NgAccount<P> {
             Some(fee_rate),
             amount,
             sweep,
+            explicit_selection,
         );
 
         match psbt {
@@ -698,27 +773,41 @@ impl<P: WalletPersister> NgAccount<P> {
         fee_rate: Option<FeeRate>,
         receive_amount: u64,
         sweep: bool,
+        explicit_selection: bool,
     ) -> Result<Psbt, CreateTxError> {
-        let mut builder = wallet.build_tx();
+        let non_coordinator_wallets = self.non_coordinator_wallets();
+        let other_wallet_coins: Vec<(OutPoint, psbt::Input, Weight)> = spendable_utxos
+            .iter()
+            .filter_map(|utxo| {
+                self.get_utxo_input(utxo, non_coordinator_wallets.clone())
+                    .map(|(input, weight)| (utxo.get_outpoint(), input, weight))
+            })
+            .collect();
+        let optional_other_wallet_coins = if sweep || explicit_selection {
+            HashSet::new()
+        } else {
+            other_wallet_coins
+                .iter()
+                .map(|(outpoint, _, _)| *outpoint)
+                .collect()
+        };
+
+        let mut builder = wallet
+            .build_tx()
+            .coin_selection(CoordinatorCoinsFirst::new(optional_other_wallet_coins));
         builder.ordering(TxOrdering::Shuffle);
         for do_not_spend_utxo in do_not_spend_utxos.iter().clone() {
             builder.add_unspendable(do_not_spend_utxo.get_outpoint());
         }
-        for spendable_utxo in spendable_utxos {
-            let outpoint = spendable_utxo.get_outpoint();
-            match self.get_utxo_input(spendable_utxo, self.non_coordinator_wallets()) {
-                None => {}
-                Some((input, weight)) => {
-                    builder
-                        .add_foreign_utxo_with_sequence(
-                            outpoint,
-                            input,
-                            weight,
-                            Sequence::ENABLE_RBF_NO_LOCKTIME,
-                        )
-                        .map_err(|_| CreateTxError::NoUtxosSelected)?;
-                }
-            }
+        for (outpoint, input, weight) in other_wallet_coins {
+            builder
+                .add_foreign_utxo_with_sequence(
+                    outpoint,
+                    input,
+                    weight,
+                    Sequence::ENABLE_RBF_NO_LOCKTIME,
+                )
+                .map_err(|_| CreateTxError::NoUtxosSelected)?;
         }
         if sweep {
             info!("drain_to ");

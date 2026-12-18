@@ -709,7 +709,7 @@ mod spend_tests {
             .get_max_bump_fee(vec![], unconfirmed_tx.clone())
             .expect("Failed to get max bump fee");
 
-        assert_eq!(rbf_max_result.max_fee_rate, FeeRateSatPerKvb(126_896)); // 31_724 sat/kwu * 4 = sat/kvB
+        assert_eq!(rbf_max_result.max_fee_rate, FeeRateSatPerKvb(187_020)); // 46_755 sat/kwu * 4 = sat/kvB
         assert!(unconfirmed_tx.fee_rate < rbf_max_result.min_fee_rate);
         //
     }
@@ -950,6 +950,83 @@ mod spend_tests {
             }
             other => panic!("expected LockedUtxoSelected, got {other:?}"),
         }
+    }
+
+    // The fixture's 25,000 coin is on the account's second (wpkh) wallet, not the preferred one.
+    fn spends(draft: &DraftTransaction, coin: &Output) -> bool {
+        draft
+            .transaction
+            .inputs
+            .iter()
+            .any(|input| input.tx_id == coin.tx_id && input.vout == coin.vout)
+    }
+
+    #[test]
+    fn test_default_send_leaves_tagged_other_type_coin_unspent() {
+        let mut account = get_ng_hot_wallet();
+        tests_util::add_funds_to_wallet(&mut account);
+        let other_type = utxo_with_amount(&account, 25_000);
+        account
+            .set_tag(other_type.get_id().as_str(), "savings")
+            .unwrap();
+
+        let draft = account.compose_psbt(pay(1_000, vec![])).unwrap();
+        assert!(!spends(&draft, &other_type));
+        assert_eq!(draft.transaction.inputs.len(), 1);
+    }
+
+    #[test]
+    fn test_default_send_declines_other_type_dust() {
+        let mut account = get_ng_hot_wallet();
+        tests_util::add_funds_to_wallet(&mut account);
+        tests_util::add_coins(&account.non_coordinator_wallets()[0], &[1_000; 10]);
+
+        let params = TransactionParams {
+            fee_rate: FeeRateSatPerKvb(20_000),
+            ..pay(80_000, vec![])
+        };
+        let draft = account.compose_psbt(params).unwrap();
+        assert!(spends(&draft, &utxo_with_amount(&account, 76_000)));
+        assert!(spends(&draft, &utxo_with_amount(&account, 25_000)));
+        assert_eq!(draft.transaction.inputs.len(), 2);
+    }
+
+    #[test]
+    fn test_selected_other_type_coin_is_spent() {
+        let mut account = get_ng_hot_wallet();
+        tests_util::add_funds_to_wallet(&mut account);
+        let other_type = utxo_with_amount(&account, 25_000);
+
+        let draft = account
+            .compose_psbt(pay(1_000, vec![other_type.clone()]))
+            .unwrap();
+        assert!(spends(&draft, &other_type));
+    }
+
+    #[test]
+    fn test_send_max_spends_every_address_type() {
+        let mut account = get_ng_hot_wallet();
+        tests_util::add_funds_to_wallet(&mut account);
+
+        let draft = account.compose_psbt(pay(101_000, vec![])).unwrap();
+        assert_eq!(draft.transaction.inputs.len(), 2);
+    }
+
+    #[test]
+    #[cfg(feature = "envoy")]
+    fn test_rbf_bump_leaves_other_type_coin_unspent() {
+        let mut account = get_ng_hot_wallet();
+        tests_util::add_funds_wallet_with_unconfirmed(&mut account);
+        let other_type = utxo_with_amount(&account, 25_000);
+        let unconfirmed_tx = account
+            .transactions()
+            .unwrap()
+            .into_iter()
+            .find(|tx| tx.confirmations == 0)
+            .expect("expected an unconfirmed tx for RBF");
+
+        let bump = account.get_max_bump_fee(vec![], unconfirmed_tx).unwrap();
+        assert!(!spends(&bump.draft_transaction, &other_type));
     }
 }
 

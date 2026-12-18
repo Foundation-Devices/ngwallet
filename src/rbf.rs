@@ -4,9 +4,9 @@ use crate::fee_rate::FeeRateSatPerKvb;
 use crate::fee_rate::FeeRateSatPerKwu;
 use crate::ngwallet::NgWallet;
 use crate::rbf::BumpFeeError::ComposeTxError;
-use crate::send::DraftTransaction;
 #[cfg(feature = "envoy")]
 use crate::send::TransactionFeeResult;
+use crate::send::{CoordinatorCoinsFirst, DraftTransaction};
 use crate::transaction::{BitcoinTransaction, Input, KeyChain, Output};
 use anyhow::Result;
 #[cfg(feature = "envoy")]
@@ -15,7 +15,7 @@ use bdk_core::bitcoin::{Network, ScriptBuf};
 #[cfg(feature = "envoy")]
 use bdk_wallet::AddressInfo;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
-use bdk_wallet::bitcoin::{Address, Amount, OutPoint, Psbt, Sequence, Txid};
+use bdk_wallet::bitcoin::{Address, Amount, OutPoint, Psbt, Sequence, Txid, Weight, psbt};
 #[cfg(feature = "envoy")]
 use bdk_wallet::error::CreateTxError::CoinSelection;
 use bdk_wallet::error::{BuildFeeBumpError, CreateTxError};
@@ -24,6 +24,7 @@ use bdk_wallet::miniscript::psbt::PsbtExt;
 use bdk_wallet::psbt::PsbtUtils;
 use bdk_wallet::{AddForeignUtxoError, KeychainKind, SignOptions, WalletPersister};
 use log::info;
+use std::collections::HashSet;
 use std::str::FromStr;
 
 #[derive(Debug)]
@@ -419,7 +420,7 @@ impl<P: WalletPersister> NgAccount<P> {
                 .bdk_wallet
                 .lock()
                 .map_err(|_| BumpFeeError::UnableToAccessWallet)?;
-            let mut tx_builder = bdk_wallet
+            let tx_builder = bdk_wallet
                 .build_fee_bump(tx_id)
                 .map_err(BumpFeeError::ComposeBumpTxError)?;
             let mature_utxos: Vec<Output> = unspend_outputs
@@ -450,42 +451,54 @@ impl<P: WalletPersister> NgAccount<P> {
             )
             .map_err(BumpFeeError::LockedUtxoSelected)?;
 
+            let draining = drain_to.is_some();
+            //find all wallets that doesnt include current tx_id
+            let non_coordinator_wallets: Vec<NgWallet<P>> = wallets
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != wallet_index)
+                .map(|(_, w)| w.clone())
+                .collect();
+            let other_wallet_coins: Vec<(OutPoint, psbt::Input, Weight)> = if draining {
+                vec![]
+            } else {
+                spendables
+                    .iter()
+                    .filter_map(|utxo| {
+                        self.get_utxo_input(utxo, non_coordinator_wallets.clone())
+                            .map(|(input, weight)| (utxo.get_outpoint(), input, weight))
+                    })
+                    .collect()
+            };
+            let optional_other_wallet_coins = if selected_outputs.is_empty() {
+                other_wallet_coins
+                    .iter()
+                    .map(|(outpoint, _, _)| *outpoint)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+
+            let mut tx_builder =
+                tx_builder.coin_selection(CoordinatorCoinsFirst::new(optional_other_wallet_coins));
             for do_not_spend_utxo in do_not_spend_utxos.clone() {
                 tx_builder.add_unspendable(do_not_spend_utxo.get_outpoint());
             }
-            let draining = drain_to.is_some();
 
             if draining {
                 info!("Draining to address: {:?}", drain_to.clone());
                 tx_builder.set_recipients(vec![]);
                 tx_builder.drain_to(drain_to.clone().unwrap().script_pubkey());
             }
-            //if user trying to drain inputs to a specific address
-            if !draining {
-                for spendable_utxo in spendables {
-                    let outpoint = spendable_utxo.get_outpoint();
-                    //find all wallets that doesnt include current tx_id
-                    let non_coordinator_wallets: Vec<NgWallet<P>> = wallets
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, _)| *idx != wallet_index)
-                        .map(|(_, w)| w.clone())
-                        .collect();
-
-                    match self.get_utxo_input(&spendable_utxo, non_coordinator_wallets) {
-                        None => {}
-                        Some((input, weight)) => {
-                            tx_builder
-                                .add_foreign_utxo_with_sequence(
-                                    outpoint,
-                                    input,
-                                    weight,
-                                    Sequence::ENABLE_RBF_NO_LOCKTIME,
-                                )
-                                .map_err(BumpFeeError::UnableToAddForeignUtxo)?;
-                        }
-                    }
-                }
+            for (outpoint, input, weight) in other_wallet_coins {
+                tx_builder
+                    .add_foreign_utxo_with_sequence(
+                        outpoint,
+                        input,
+                        weight,
+                        Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    )
+                    .map_err(BumpFeeError::UnableToAddForeignUtxo)?;
             }
 
             if let Some(fee) = fee_absolute {
