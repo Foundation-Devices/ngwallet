@@ -925,12 +925,13 @@ impl<P: WalletPersister> NgAccount<P> {
                 .lock()
                 .unwrap()
                 .public_descriptor(KeychainKind::External)
-                .to_string();
+                .clone();
 
-            // Add xpub entry
-            let xpub = utils::extract_xpub_from_descriptor(&descriptor);
+            // Add an xpub entry per signer
             let label_opt = (!config.name.is_empty()).then_some(config.name.as_str());
-            result.push(utils::build_key_json("xpub", &xpub, label_opt, None, None));
+            for xpub in utils::descriptor_xpubs(&descriptor) {
+                result.push(utils::build_key_json("xpub", &xpub, label_opt, None, None));
+            }
 
             // Add UTXO entries
             let utxos = wallet.utxos()?;
@@ -947,7 +948,7 @@ impl<P: WalletPersister> NgAccount<P> {
             }
 
             // Add TX entries, linked to correct descriptor origin
-            let origin = utils::extract_descriptor_origin(&descriptor);
+            let origin = utils::descriptor_origin(&descriptor)?;
 
             let txs = wallet.transactions()?;
             for tx in txs {
