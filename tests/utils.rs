@@ -229,5 +229,70 @@ pub mod tests_util {
             },
         );
     }
+
+    /// A Taproot and a native SegWit wallet, each with change addresses of its own. The other
+    /// test accounts give both wallets the same ones.
+    pub fn get_ng_hot_wallet_with_separate_change() -> NgAccount<Connection> {
+        const KEY: &str = "tprv8ZgxMBicQKsPeF3suFMx4YnZMeEemCKLTmTCWDzg92YSB2tLhmWmyvmCXn8anZ4XuZAuwiGB9Q4UkZKcEHFZFy792UtGSRtAqaHWc64QH2q";
+        let descriptors = [("tr", 86), ("wpkh", 84)]
+            .map(|(script, purpose)| Descriptor {
+                internal: format!("{script}({KEY}/{purpose}'/1'/0'/1/*)"),
+                external: Some(format!("{script}({KEY}/{purpose}'/1'/0'/0/*)")),
+                bdk_persister: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
+            })
+            .into();
+
+        NgAccountBuilder::default()
+            .name("Passport Prime".to_string())
+            .color("red".to_string())
+            .seed_has_passphrase(false)
+            .device_serial(None)
+            .date_added(None)
+            .preferred_address_type(AddressType::P2tr)
+            .index(0)
+            .descriptors(descriptors)
+            .date_synced(None)
+            .account_path(None)
+            .network(Network::Signet)
+            .id("1234567890".to_string())
+            .build_in_memory()
+            .unwrap()
+    }
+
+    /// Sends 10,000 sats from one of the account's wallets to another. The unconfirmed
+    /// transaction ends up in both wallets, as it does after a sync. Returns its id.
+    pub fn add_unconfirmed_transfer<P: WalletPersister>(
+        account: &NgAccount<P>,
+        from: usize,
+        to: usize,
+    ) -> String {
+        let wallets = account.wallets.read().unwrap();
+        let to_address = wallets[to]
+            .bdk_wallet
+            .lock()
+            .unwrap()
+            .next_unused_address(KeychainKind::External);
+
+        let transaction = {
+            let mut wallet = wallets[from].bdk_wallet.lock().unwrap();
+            let mut builder = wallet.build_tx();
+            builder
+                .add_recipient(to_address.script_pubkey(), Amount::from_sat(10_000))
+                .fee_rate(FeeRate::from_sat_per_vb(1).unwrap());
+            let mut psbt = builder.finish().unwrap();
+            wallet
+                .sign(&mut psbt, Default::default())
+                .expect("Failed to sign PSBT");
+            psbt.extract_tx().unwrap()
+        };
+
+        let txid = transaction.compute_txid();
+        for index in [from, to] {
+            let mut wallet = wallets[index].bdk_wallet.lock().unwrap();
+            bdk_wallet::test_utils::insert_tx(&mut wallet, transaction.clone());
+            insert_seen_at(&mut wallet, txid, 1);
+        }
+        txid.to_string()
+    }
 }
 //creates a new account with the descriptors,in memory db's

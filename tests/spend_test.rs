@@ -915,6 +915,41 @@ mod spend_tests {
     }
 
     #[test]
+    fn rbf_of_a_transfer_between_wallets_uses_the_sending_wallet() {
+        for (from, to) in [(0, 1), (1, 0)] {
+            let mut account = tests_util::get_ng_hot_wallet_with_separate_change();
+            tests_util::add_funds_to_wallet(&mut account);
+            let transfer_id = tests_util::add_unconfirmed_transfer(&account, from, to);
+            let transfer = account
+                .transactions()
+                .unwrap()
+                .into_iter()
+                .find(|tx| tx.tx_id == transfer_id)
+                .unwrap();
+
+            let bump = account
+                .get_max_bump_fee(vec![], transfer.clone())
+                .unwrap_or_else(|e| panic!("bump from wallet {from} to {to}: {e:?}"));
+            let cancellation = account
+                .compose_cancellation_tx(transfer.clone())
+                .unwrap_or_else(|e| panic!("cancellation from wallet {from} to {to}: {e:?}"));
+
+            let payment = |draft: &DraftTransaction| {
+                let mut outputs = draft.transaction.outputs.iter();
+                outputs.any(|output| output.amount == 10_000)
+            };
+            assert!(payment(&bump.draft_transaction));
+            assert!(!payment(&cancellation));
+            for draft in [bump.draft_transaction, cancellation] {
+                assert!(draft.is_finalized);
+                assert!(draft.transaction.inputs.iter().any(|input| {
+                    input.tx_id == transfer.inputs[0].tx_id && input.vout == transfer.inputs[0].vout
+                }));
+            }
+        }
+    }
+
+    #[test]
     fn test_rbf_rejects_locked_selected_utxo() {
         let mut account = get_ng_hot_wallet();
         tests_util::add_funds_wallet_with_unconfirmed(&mut account);
