@@ -573,6 +573,7 @@ mod psbt_security_tests {
 #[cfg(feature = "envoy")]
 mod spend_tests {
     use crate::utils::tests_util;
+    use bdk_wallet::KeychainKind;
     use bdk_wallet::coin_selection::InsufficientFunds;
     use bdk_wallet::error::CreateTxError;
     use bdk_wallet::rusqlite::Connection;
@@ -912,6 +913,64 @@ mod spend_tests {
             }
             other => panic!("expected LockedUtxoSelected, got {other:?}"),
         }
+    }
+
+    fn last_change_index(account: &NgAccount<Connection>) -> Option<u32> {
+        account
+            .get_coordinator_wallet()
+            .bdk_wallet
+            .lock()
+            .unwrap()
+            .derivation_index(KeychainKind::Internal)
+    }
+
+    #[test]
+    fn composing_a_cancellation_again_reuses_the_change_address() {
+        let mut account = get_ng_hot_wallet();
+        tests_util::add_funds_wallet_with_unconfirmed(&mut account);
+        let unconfirmed_tx = account
+            .transactions()
+            .unwrap()
+            .into_iter()
+            .find(|tx| tx.confirmations == 0)
+            .unwrap();
+
+        let first = account
+            .compose_cancellation_tx(unconfirmed_tx.clone())
+            .unwrap();
+        let revealed = last_change_index(&account);
+        let second = account
+            .compose_cancellation_tx(unconfirmed_tx.clone())
+            .unwrap();
+
+        // The pending transaction's own change is at index 0.
+        assert_eq!(revealed, Some(1));
+        assert_eq!(last_change_index(&account), revealed);
+        assert_eq!(
+            first.transaction.outputs[0].address,
+            second.transaction.outputs[0].address
+        );
+    }
+
+    #[test]
+    fn rejected_cancellation_reveals_no_change_address() {
+        let mut account = get_ng_hot_wallet();
+        tests_util::add_funds_wallet_with_unconfirmed(&mut account);
+        let unconfirmed_tx = account
+            .transactions()
+            .unwrap()
+            .into_iter()
+            .find(|tx| tx.confirmations == 0)
+            .unwrap();
+        let change = unconfirmed_tx.get_change_output().unwrap().get_id();
+        account.set_do_not_spend(&change, true).unwrap();
+        let revealed = last_change_index(&account);
+
+        assert!(matches!(
+            account.compose_cancellation_tx(unconfirmed_tx),
+            Err(BumpFeeError::ChangeOutputLocked)
+        ));
+        assert_eq!(last_change_index(&account), revealed);
     }
 
     #[test]
