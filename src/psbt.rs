@@ -425,6 +425,15 @@ where
 
     let fingerprint = master_key.fingerprint(secp);
 
+    // A coin listed twice counts twice in the input total and the fee, for a
+    // transaction no node accepts.
+    let mut spent_outpoints = HashSet::new();
+    for (i, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+        if !spent_outpoints.insert(txin.previous_output) {
+            return Err(Error::FraudulentInput { index: i });
+        }
+    }
+
     // TODO: After validating these xpubs use these to validate further
     // derivations in the inputs and outputs, to also verify the keys that
     // aren't "ours" to avoid creating spending from/to a multisig where
