@@ -193,6 +193,37 @@ mod psbt_security_tests {
     }
 
     #[test]
+    fn psbt_rejects_a_coin_listed_twice() {
+        let secp = test_secp();
+        let master = test_master_key();
+        let (pk, path, fp) = derive_test_key(&secp, "m/84'/1'/0'/0/0");
+
+        let address = Address::p2wpkh(&CompressedPublicKey(pk), Network::Testnet);
+        let txout = TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: address.script_pubkey(),
+        };
+
+        let (prev_tx, txid) = prev_tx_with_output(txout.clone());
+        let mut psbt = Psbt::from_unsigned_tx(dummy_unsigned_tx(txid)).unwrap();
+        psbt.inputs[0].non_witness_utxo = Some(prev_tx);
+        psbt.inputs[0].witness_utxo = Some(txout);
+        psbt.inputs[0].bip32_derivation.insert(pk, (fp, path));
+
+        let details = validate(&secp, &master, &psbt, Network::Testnet, STRICT).unwrap();
+        assert_eq!(details.fee, Amount::from_sat(1_000));
+
+        // The second copy would raise the fee shown to 101,000 sats.
+        psbt.unsigned_tx.input.push(dummy_txin(txid));
+        psbt.inputs.push(psbt.inputs[0].clone());
+        let result = validate(&secp, &master, &psbt, Network::Testnet, STRICT);
+        assert!(
+            matches!(result, Err(Error::FraudulentInput { index: 1 })),
+            "a coin listed twice must be rejected, got: {result:?}"
+        );
+    }
+
+    #[test]
     fn psbt_cross_map_decoys_are_external() {
         let secp = test_secp();
         let master = test_master_key();
