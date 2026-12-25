@@ -573,15 +573,20 @@ mod psbt_security_tests {
 #[cfg(feature = "envoy")]
 mod spend_tests {
     use crate::utils::tests_util;
+    use bdk_wallet::bitcoin::opcodes::all::OP_CHECKMULTISIG;
+    use bdk_wallet::bitcoin::script::Builder;
+    use bdk_wallet::bitcoin::{Address, Amount, Psbt, PublicKey, ScriptBuf};
     use bdk_wallet::coin_selection::InsufficientFunds;
     use bdk_wallet::error::CreateTxError;
     use bdk_wallet::rusqlite::Connection;
+    use bdk_wallet::test_utils::{insert_seen_at, insert_tx};
     use ngwallet::account::NgAccount;
     use ngwallet::rbf::BumpFeeError;
     use ngwallet::send::{
         DraftTransaction, FeeRateSatPerKvb, TransactionComposeError, TransactionParams,
     };
-    use ngwallet::transaction::Output;
+    use ngwallet::transaction::{BitcoinTransaction, Output};
+    use std::str::FromStr;
 
     use crate::utils::tests_util::get_ng_hot_wallet;
 
@@ -712,6 +717,95 @@ mod spend_tests {
         assert_eq!(rbf_max_result.max_fee_rate, FeeRateSatPerKvb(126_896)); // 31_724 sat/kwu * 4 = sat/kvB
         assert!(unconfirmed_tx.fee_rate < rbf_max_result.min_fee_rate);
         //
+    }
+
+    // Sends the outputs from the coordinator wallet and returns the unconfirmed
+    // transaction as the account lists it.
+    fn send_unconfirmed(
+        account: &NgAccount<Connection>,
+        outputs: &[(ScriptBuf, u64)],
+    ) -> BitcoinTransaction {
+        let coordinator = account.get_coordinator_wallet();
+        let mut wallet = coordinator.bdk_wallet.lock().unwrap();
+        let mut builder = wallet.build_tx();
+        for (script, amount) in outputs {
+            builder.add_recipient(script.clone(), Amount::from_sat(*amount));
+        }
+        let mut psbt = builder.finish().unwrap();
+        wallet.sign(&mut psbt, Default::default()).unwrap();
+        let tx = psbt.extract_tx().unwrap();
+        let txid = tx.compute_txid();
+        insert_tx(&mut wallet, tx);
+        insert_seen_at(&mut wallet, txid, 1);
+        drop(wallet);
+
+        account
+            .transactions()
+            .unwrap()
+            .into_iter()
+            .find(|tx| tx.tx_id == txid.to_string())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_rbf_keeps_outputs_without_an_address() {
+        let key: PublicKey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+            .parse()
+            .unwrap();
+        let bare_multisig = Builder::new()
+            .push_int(1)
+            .push_key(&key)
+            .push_key(&key)
+            .push_int(2)
+            .push_opcode(OP_CHECKMULTISIG)
+            .into_script();
+        let payment = Address::from_str(RECIPIENT)
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+
+        for (script, amount, label) in [
+            (ScriptBuf::new_op_return(b"note"), 0, "OP_RETURN"),
+            (ScriptBuf::new_p2pk(&key), 1_000, "Unknown script"),
+            (bare_multisig, 1_000, "Unknown script"),
+        ] {
+            let mut account = get_ng_hot_wallet();
+            tests_util::add_funds_to_wallet(&mut account);
+            let sent = send_unconfirmed(
+                &account,
+                &[(payment.clone(), 800), (script.clone(), amount)],
+            );
+
+            let bump = account.get_max_bump_fee(vec![], sent).unwrap();
+            let draft = bump.draft_transaction;
+            let tx = Psbt::deserialize(&draft.psbt).unwrap().unsigned_tx;
+            assert!(
+                tx.output
+                    .iter()
+                    .any(|o| o.script_pubkey == script && o.value.to_sat() == amount)
+            );
+            assert!(
+                draft
+                    .transaction
+                    .outputs
+                    .iter()
+                    .any(|o| o.address == label && o.amount == amount)
+            );
+            // The draft shows the payment, whichever output the original is listed under.
+            assert_eq!(draft.transaction.address, RECIPIENT);
+            assert_eq!(draft.transaction.amount, -800);
+        }
+    }
+
+    #[test]
+    fn test_rbf_without_any_payment_address() {
+        let mut account = get_ng_hot_wallet();
+        tests_util::add_funds_to_wallet(&mut account);
+        let sent = send_unconfirmed(&account, &[(ScriptBuf::new_op_return(b"note"), 0)]);
+
+        let bump = account.get_max_bump_fee(vec![], sent).unwrap();
+        assert_eq!(bump.draft_transaction.transaction.address, "OP_RETURN");
+        assert_eq!(bump.draft_transaction.transaction.amount, 0);
     }
 
     //
