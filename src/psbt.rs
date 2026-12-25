@@ -609,7 +609,7 @@ where
                             )?;
                         }
                         None => {
-                            let required_signers = multisig::disassemble(witness_script)
+                            let required_signers = multisig::disassemble_sorted(witness_script)
                                 .map_err(|_| Error::InvalidMultisigScript { index: i })?;
                             let multisig_descriptors = p2wsh::multisig_descriptor(
                                 required_signers,
@@ -617,9 +617,13 @@ where
                                 &input.bip32_derivation,
                             )?;
 
-                            for descriptor in multisig_descriptors {
-                                descriptors.insert(descriptor);
-                            }
+                            insert_discovered_multisig_descriptors(
+                                secp,
+                                multisig_descriptors,
+                                &input.bip32_derivation,
+                                &funding_utxo.script_pubkey,
+                                &mut descriptors,
+                            )?;
                         }
                     }
                 } else {
@@ -685,17 +689,23 @@ where
                                     )?;
                                 }
                                 None => {
-                                    let required_signers = multisig::disassemble(witness_script)
-                                        .map_err(|_| Error::InvalidMultisigScript { index: i })?;
+                                    let required_signers = multisig::disassemble_sorted(
+                                        witness_script,
+                                    )
+                                    .map_err(|_| Error::InvalidMultisigScript { index: i })?;
                                     let multisig_descriptors = p2sh::wsh_multisig_descriptor(
                                         required_signers,
                                         &psbt.xpub,
                                         &input.bip32_derivation,
                                     )?;
 
-                                    for descriptor in multisig_descriptors {
-                                        descriptors.insert(descriptor);
-                                    }
+                                    insert_discovered_multisig_descriptors(
+                                        secp,
+                                        multisig_descriptors,
+                                        &input.bip32_derivation,
+                                        &funding_utxo.script_pubkey,
+                                        &mut descriptors,
+                                    )?;
                                 }
                             }
                         } else {
@@ -736,9 +746,13 @@ where
                                 &input.bip32_derivation,
                             )?;
 
-                            for descriptor in multisig_descriptors {
-                                descriptors.insert(descriptor);
-                            }
+                            insert_discovered_multisig_descriptors(
+                                secp,
+                                multisig_descriptors,
+                                &input.bip32_derivation,
+                                &funding_utxo.script_pubkey,
+                                &mut descriptors,
+                            )?;
                         }
                     }
                 } else {
@@ -1124,6 +1138,46 @@ fn insert_registered_multisig_descriptors<C: Signing + Verification>(
             .map_err(|_| Error::InvalidMultisigDescriptor)?;
         descriptors.insert(descriptor);
     }
+    Ok(())
+}
+
+/// Insert the external and internal descriptors rebuilt from an input's
+/// metadata, after checking that they describe the wallet holding its coin.
+///
+/// The caller may offer to import that wallet, and metadata that doesn't match
+/// the coin would import one with other addresses.
+#[allow(clippy::mutable_key_type)]
+fn insert_discovered_multisig_descriptors<C: Verification>(
+    secp: &Secp256k1<C>,
+    discovered: [ExtendedDescriptor; 2],
+    bip32_derivations: &BTreeMap<PublicKey, KeySource>,
+    funding_script_pubkey: &ScriptBuf,
+    descriptors: &mut HashSet<ExtendedDescriptor>,
+) -> Result<(), Error> {
+    // Any key's path will do: cosigners on another keychain or address index
+    // don't give the funding script.
+    let derives_coin = bip32_derivations
+        .values()
+        .next()
+        .and_then(|(_, path)| match path.as_ref() {
+            [
+                ..,
+                ChildNumber::Normal { index: keychain },
+                ChildNumber::Normal {
+                    index: address_index,
+                },
+            ] => discovered
+                .get(*keychain as usize)?
+                .derived_descriptor(secp, *address_index)
+                .ok(),
+            _ => None,
+        })
+        .is_some_and(|descriptor| descriptor.script_pubkey() == *funding_script_pubkey);
+    if !derives_coin {
+        return Err(Error::InvalidMultisigDescriptor);
+    }
+
+    descriptors.extend(discovered);
     Ok(())
 }
 
