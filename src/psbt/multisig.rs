@@ -4,6 +4,9 @@ use bdk_wallet::bitcoin::{PublicKey, Script};
 use std::iter::Peekable;
 use thiserror::Error;
 
+/// The most keys OP_CHECKMULTISIG accepts.
+const MAX_KEYS: u8 = 20;
+
 /// Errors that can happen during the disassembly of the multi-sig script.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -83,6 +86,14 @@ fn disassemble_inner(script: &Script) -> Result<(u8, Vec<PublicKey>), Error> {
     }
 }
 
+/// Whether `script` is a bare multisig script.
+///
+/// `Script::is_multisig` only knows key counts that have their own opcode, up
+/// to 16, while a witness script can have 20 keys.
+pub fn is_multisig(script: &Script) -> bool {
+    script.is_multisig() || disassemble_inner(script).is_ok()
+}
+
 fn parse_pushnum(instructions: &mut Peekable<Instructions>) -> Option<Result<u8, Error>> {
     match instructions.next()? {
         Ok(Instruction::Op(op)) => {
@@ -93,14 +104,19 @@ fn parse_pushnum(instructions: &mut Peekable<Instructions>) -> Option<Result<u8,
                 Some(Err(Error::ExpectedPushnum))
             }
         }
-        Ok(_) => Some(Err(Error::ExpectedPushnum)),
+        // Counts above 16 have no opcode of their own and are pushed as a byte.
+        Ok(Instruction::PushBytes(push_bytes)) => match push_bytes.as_bytes() {
+            [n @ 17..=MAX_KEYS] => Some(Ok(*n)),
+            _ => Some(Err(Error::ExpectedPushnum)),
+        },
         Err(_) => Some(Err(Error::MalformedScript)),
     }
 }
 
 fn parse_public_key(instructions: &mut Peekable<Instructions>) -> Option<Result<PublicKey, Error>> {
     match instructions.peek()? {
-        Ok(Instruction::PushBytes(push_bytes)) => {
+        // A single byte is the key count that follows the keys.
+        Ok(Instruction::PushBytes(push_bytes)) if push_bytes.len() != 1 => {
             match PublicKey::from_slice(push_bytes.as_bytes()) {
                 Ok(pk) => {
                     instructions.next();
