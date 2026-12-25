@@ -573,9 +573,11 @@ mod psbt_security_tests {
 #[cfg(feature = "envoy")]
 mod spend_tests {
     use crate::utils::tests_util;
+    use bdk_wallet::bitcoin::{Amount, Psbt};
     use bdk_wallet::coin_selection::InsufficientFunds;
     use bdk_wallet::error::CreateTxError;
     use bdk_wallet::rusqlite::Connection;
+    use bdk_wallet::test_utils::{ReceiveTo, receive_output};
     use ngwallet::account::NgAccount;
     use ngwallet::rbf::BumpFeeError;
     use ngwallet::send::{
@@ -602,6 +604,38 @@ mod spend_tests {
         assert_eq!(draft.max_fee_rate, FeeRateSatPerKvb(553_828)); // 138_457 sat/kwu * 4 = sat/kvB
         assert_eq!(draft.min_fee_rate, FeeRateSatPerKvb(1000)); // 1 sat/vB in sat/kvB
         check_draft_tx_match_params(draft.draft_transaction.clone(), params.clone());
+    }
+
+    #[test]
+    fn sweep_max_fee_leaves_the_dust_limit_of_the_destination() {
+        const TAPROOT: &str = "tb1pspfcrvz538vvj9f9gfkd85nu5ty98zw9y5e302kha6zurv6vg07s8z7a8w";
+        const SEGWIT: &str = "tb1qg6epy90xx0hvhegetcx7t8pmwa5ydp4seean6q";
+        const LEGACY: &str = "mxq7YK9GRJ5HjB9JqTThpAaJqwZ5D6KYtP";
+
+        for (balance, address, dust_limit) in [
+            (573, TAPROOT, 330),
+            (500, SEGWIT, 294),
+            (700, LEGACY, 546),
+            (5_000, TAPROOT, 330),
+        ] {
+            let account = get_ng_hot_wallet();
+            receive_output(
+                &mut account.get_coordinator_wallet().bdk_wallet.lock().unwrap(),
+                Amount::from_sat(balance),
+                ReceiveTo::Mempool(1),
+            );
+            let mut params = pay(balance, vec![]);
+            params.address = address.to_string();
+
+            let result = account.get_max_fee(params).unwrap();
+            let psbt = Psbt::deserialize(&result.draft_transaction.psbt).unwrap();
+            let vsize = psbt.extract_tx().unwrap().vsize() as u64;
+            let max_fee = result.max_fee_rate.0 * vsize / 1000;
+            assert!(
+                max_fee.abs_diff(balance - dust_limit) <= 1,
+                "sweeping {balance} to {address}: max fee {max_fee}"
+            );
+        }
     }
 
     #[test]

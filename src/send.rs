@@ -149,9 +149,9 @@ impl<P: WalletPersister> NgAccount<P> {
 
         let mut receive_amount = amount;
         //if user is trying to sweep in order to find the max fee we set receive to min spend…
-        //amount which is dust limit
+        //amount which is the dust limit of the destination's script type
         if spendable_balance == amount {
-            receive_amount = 573; //dust limit
+            receive_amount = script.minimal_non_dust().to_sat();
         }
 
         // Fix 4: Use saturating_sub to prevent underflow
