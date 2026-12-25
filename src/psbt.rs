@@ -591,7 +591,7 @@ where
                     return Err(Error::FraudulentInput { index: i });
                 }
 
-                if witness_script.is_multisig() {
+                if multisig::is_multisig(witness_script) {
                     match registered_multisig {
                         Some(multisig) => {
                             validate_registered_multisig_input(
@@ -667,7 +667,7 @@ where
                             return Err(Error::FraudulentInput { index: i });
                         }
 
-                        if witness_script.is_multisig() {
+                        if multisig::is_multisig(witness_script) {
                             match registered_multisig {
                                 Some(multisig) => {
                                     validate_registered_multisig_input(

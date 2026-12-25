@@ -9,6 +9,7 @@ use ngwallet::bdk_wallet::bitcoin::{
     secp256k1::{All, PublicKey as SecpPublicKey, Secp256k1},
     transaction::Version,
 };
+use ngwallet::bdk_wallet::{KeychainKind, SignOptions, Wallet};
 use ngwallet::config::{AddressType, MultiSigDetails, MultiSigSigner};
 use ngwallet::psbt::{Error, OutputKind, TransactionDetails, ValidationOptions, validate};
 use std::str::FromStr;
@@ -172,18 +173,23 @@ fn honest_psbt_with_roots(
     format: AddressType,
     accounts: [DerivationPath; 2],
 ) -> (Psbt, MultiSigDetails) {
-    let secp = Secp256k1::new();
-    let masters = [master(1), master(2)];
+    honest_psbt_of(format, 2, &[master(1), master(2)], &accounts)
+}
 
-    let input_keys = keys_at_roots(&secp, &accounts, "0/0", &masters);
-    let change_keys = keys_at_roots(&secp, &accounts, "1/0", &masters);
-    let input_script = multi_script(2, [input_keys[0].0, input_keys[1].0]);
-    let (txin, input) = input_for(format, &input_script, INPUT_SATS, &input_keys);
-    let (change_txout, change_output) = output_for(
-        format,
-        &multi_script(2, [change_keys[0].0, change_keys[1].0]),
-        &change_keys,
-    );
+/// An honest spend from the registered `threshold`-of-`masters` wallet.
+fn honest_psbt_of(
+    format: AddressType,
+    threshold: usize,
+    masters: &[Xpriv],
+    accounts: &[DerivationPath],
+) -> (Psbt, MultiSigDetails) {
+    let secp = Secp256k1::new();
+    let script_of = |keys: &Keys| multi_script(threshold as i64, keys.iter().map(|key| key.0));
+
+    let input_keys = keys_at_roots(&secp, accounts, "0/0", masters);
+    let change_keys = keys_at_roots(&secp, accounts, "1/0", masters);
+    let (txin, input) = input_for(format, &script_of(&input_keys), INPUT_SATS, &input_keys);
+    let (change_txout, change_output) = output_for(format, &script_of(&change_keys), &change_keys);
 
     let payment = keys_at(&secp, &account_path(format, 0), "0/0", &[master(3)]);
     let tx = Transaction {
@@ -202,7 +208,7 @@ fn honest_psbt_with_roots(
     let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
     psbt.inputs = vec![input];
     psbt.outputs = vec![change_output, psbt::Output::default()];
-    for (master, account) in masters.iter().zip(&accounts) {
+    for (master, account) in masters.iter().zip(accounts) {
         psbt.xpub.insert(
             xpub_at(&secp, master, account),
             (master.fingerprint(&secp), account.clone()),
@@ -211,7 +217,7 @@ fn honest_psbt_with_roots(
 
     let signers = masters
         .iter()
-        .zip(&accounts)
+        .zip(accounts)
         .map(|(master, account)| {
             MultiSigSigner::new(
                 account,
@@ -220,9 +226,89 @@ fn honest_psbt_with_roots(
             )
         })
         .collect();
-    let details =
-        MultiSigDetails::new(2, 2, format, Some(NetworkKind::Test.into()), signers).unwrap();
+    let details = MultiSigDetails::new(
+        threshold,
+        masters.len(),
+        format,
+        Some(NetworkKind::Test.into()),
+        signers,
+    )
+    .unwrap();
     (psbt, details)
+}
+
+/// A wallet of `details` that signs for `master`.
+fn signing_wallet(details: &MultiSigDetails, master: &Xpriv, account: &DerivationPath) -> Wallet {
+    let secp = Secp256k1::new();
+    let xpriv = master.derive_priv(&secp, account).unwrap();
+    let xpub = Xpub::from_priv(&secp, &xpriv);
+    let [external, internal] = [KeychainKind::External, KeychainKind::Internal].map(|keychain| {
+        let (descriptor, _) = details.to_descriptor(keychain, &secp, None).unwrap();
+        format!("{descriptor:#}").replace(&xpub.to_string(), &xpriv.to_string())
+    });
+    Wallet::create(external, internal)
+        .network(NETWORK)
+        .lookahead(1)
+        .create_wallet_no_persist()
+        .unwrap()
+}
+
+/// Key counts above 16 have no opcode of their own in the witness script.
+#[test]
+fn multisig_with_up_to_twenty_keys_can_be_spent() {
+    for format in FORMATS {
+        for (threshold, total) in [(2, 17), (2, 20), (17, 20)] {
+            let case = format!("{threshold}-of-{total} {format:?}");
+            let masters: Vec<_> = (1..=total).map(master).collect();
+            let accounts = vec![account_path(format, 0); masters.len()];
+            let (mut psbt, details) = honest_psbt_of(format, threshold, &masters, &accounts);
+
+            let result = validate_with(&details, &psbt).expect(&case);
+            assert!(
+                matches!(result.outputs[0].kind, OutputKind::Change(_)),
+                "{case}"
+            );
+            let discovered = validate(
+                &Secp256k1::new(),
+                &masters[0],
+                &psbt,
+                NETWORK,
+                ValidationOptions::default(),
+            )
+            .expect(&case);
+            assert_eq!(discovered.descriptors, result.descriptors, "{case}");
+
+            // The device signs with BDK, the cosigners with their own keys.
+            let device = signing_wallet(&details, &masters[0], &accounts[0]);
+            let options = SignOptions {
+                try_finalize: false,
+                ..Default::default()
+            };
+            device.sign(&mut psbt, options.clone()).unwrap();
+            for cosigner in &masters[1..threshold] {
+                psbt.sign(cosigner, &Secp256k1::new()).unwrap();
+            }
+            assert_eq!(psbt.inputs[0].partial_sigs.len(), threshold, "{case}");
+            assert!(device.finalize_psbt(&mut psbt, options).unwrap(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn multisig_with_twenty_one_keys_is_refused() {
+    let secp = Secp256k1::new();
+    let account = account_path(AddressType::P2wsh, 0);
+    let signers = (1..=21)
+        .map(|seed| {
+            let master = master(seed);
+            MultiSigSigner::new(
+                &account,
+                &master.fingerprint(&secp),
+                &xpub_at(&secp, &master, &account),
+            )
+        })
+        .collect();
+    assert!(MultiSigDetails::new(2, 21, AddressType::P2wsh, None, signers).is_err());
 }
 
 #[test]
