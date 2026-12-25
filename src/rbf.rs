@@ -8,6 +8,7 @@ use crate::send::DraftTransaction;
 #[cfg(feature = "envoy")]
 use crate::send::TransactionFeeResult;
 use crate::transaction::{BitcoinTransaction, Input, KeyChain, Output};
+use crate::utils;
 use anyhow::Result;
 #[cfg(feature = "envoy")]
 use bdk_core::bitcoin::policy::DEFAULT_INCREMENTAL_RELAY_FEE;
@@ -296,9 +297,7 @@ impl<P: WalletPersister> NgAccount<P> {
                     .map(|(index, tx_out)| {
                         let script = tx_out.script_pubkey.clone();
                         let derivation = self.derivation_of_spk(script.clone());
-                        let address = Address::from_script(&script, self.network())
-                            .unwrap()
-                            .to_string();
+                        let address = utils::get_address_as_string(&script, self.network());
                         let mut out_put_tag: Option<String> = change_out_put_tag.clone();
                         let mut out_put_do_not_spend_change = false;
                         if let Some(path) = derivation {
@@ -329,22 +328,33 @@ impl<P: WalletPersister> NgAccount<P> {
                     })
                     .collect::<Vec<Output>>();
 
+                //a transaction with an OP_RETURN can be listed under that output,
+                //show the address it pays instead
+                let address = if Address::from_str(&address).is_ok() {
+                    address
+                } else {
+                    new_outputs
+                        .iter()
+                        .filter(|output| output.keychain.is_none())
+                        .map(|output| output.address.clone())
+                        .find(|address| Address::from_str(address).is_ok())
+                        .unwrap_or(address)
+                };
+
                 let inputs = transaction
                     .input
                     .clone()
                     .iter()
                     .map(|input| {
-                        let utxo_tx = transactions
-                            .clone()
-                            .into_iter()
+                        let out = transactions
+                            .iter()
                             .find(|tx| tx.tx_id == input.previous_output.txid.to_string())
-                            .unwrap();
-                        let out = utxo_tx
-                            .outputs
-                            .clone()
-                            .into_iter()
-                            .find(|tx| tx.vout == input.previous_output.vout)
-                            .unwrap();
+                            .and_then(|tx| {
+                                tx.outputs
+                                    .iter()
+                                    .find(|output| output.vout == input.previous_output.vout)
+                            })
+                            .ok_or(BumpFeeError::TransactionNotFound())?;
 
                         let script = input.script_sig.clone();
                         let derivation = self.derivation_of_spk(script.clone());
@@ -355,14 +365,14 @@ impl<P: WalletPersister> NgAccount<P> {
                                 input_tag = current_transaction.get_change_tag();
                             }
                         }
-                        Input {
+                        Ok(Input {
                             tx_id: input.previous_output.txid.to_string(),
                             vout: input.previous_output.vout,
                             amount: out.amount,
                             tag: input_tag,
-                        }
+                        })
                     })
-                    .collect::<Vec<Input>>();
+                    .collect::<Result<Vec<Input>, BumpFeeError>>()?;
 
                 let transaction = Self::transform_psbt_to_bitcointx(
                     psbt.clone(),
