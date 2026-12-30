@@ -388,9 +388,150 @@ mod psbt_security_tests {
             Err(Error::UntrustedWitnessUtxo { index: 1 })
         ));
         assert!(validate(&secp, &master, &psbt, Network::Testnet, TRUSTING).is_ok());
+    }
 
-        psbt.inputs[1].final_script_sig = Some(ScriptBuf::new());
-        assert!(validate(&secp, &master, &psbt, Network::Testnet, STRICT).is_ok());
+    /// A PSBT that spends `ours` with its previous transaction, and `foreign` without it.
+    fn psbt_with_foreign_input(
+        (funding_out, our_input): (TxOut, psbt::Input),
+        (foreign_out, foreign_input): (TxOut, psbt::Input),
+    ) -> Psbt {
+        let (prev_tx, txid) = prev_tx_with_output(funding_out.clone());
+        let mut unsigned_tx = dummy_unsigned_tx(txid);
+        unsigned_tx.input.push(dummy_txin(
+            Txid::from_str("9090909090909090909090909090909090909090909090909090909090909090")
+                .unwrap(),
+        ));
+        let mut psbt = Psbt::from_unsigned_tx(unsigned_tx).unwrap();
+        psbt.inputs[0] = psbt::Input {
+            non_witness_utxo: Some(prev_tx),
+            witness_utxo: Some(funding_out),
+            ..our_input
+        };
+        psbt.inputs[1] = psbt::Input {
+            witness_utxo: Some(foreign_out),
+            ..foreign_input
+        };
+        psbt
+    }
+
+    fn our_p2wpkh_input(secp: &Secp256k1<All>) -> (TxOut, psbt::Input) {
+        let (pk, path, fp) = derive_test_key(secp, "m/84'/1'/0'/0/0");
+        let address = Address::p2wpkh(&CompressedPublicKey(pk), Network::Testnet);
+        (
+            TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: address.script_pubkey(),
+            },
+            psbt::Input {
+                bip32_derivation: [(pk, (fp, path))].into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn our_p2tr_input(secp: &Secp256k1<All>) -> (TxOut, psbt::Input) {
+        let (pk, path, fp) = derive_test_key(secp, "m/86'/1'/0'/0/0");
+        let x_only_pk = pk.x_only_public_key().0;
+        let address = Address::p2tr(secp, x_only_pk, None, Network::Testnet);
+        (
+            TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: address.script_pubkey(),
+            },
+            psbt::Input {
+                tap_internal_key: Some(x_only_pk),
+                tap_key_origins: [(x_only_pk, (vec![], (fp, path)))].into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Foreign inputs that bdk_wallet doesn't ask the previous transaction of: finalized or
+    /// Taproot ones.
+    fn exempt_foreign_inputs(secp: &Secp256k1<All>) -> [(TxOut, psbt::Input); 4] {
+        let key = Xpriv::new_master(Network::Testnet, &[42; 32]).unwrap();
+        let pk = Xpub::from_priv(secp, &key).public_key;
+        let x_only_pk = pk.x_only_public_key().0;
+        let p2wpkh = TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: Address::p2wpkh(&CompressedPublicKey(pk), Network::Testnet)
+                .script_pubkey(),
+        };
+        let p2tr = TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: Address::p2tr(secp, x_only_pk, None, Network::Testnet).script_pubkey(),
+        };
+        [
+            (
+                p2wpkh.clone(),
+                psbt::Input {
+                    final_script_sig: Some(ScriptBuf::new()),
+                    ..Default::default()
+                },
+            ),
+            (
+                p2wpkh,
+                psbt::Input {
+                    final_script_witness: Some(Witness::from_slice(&[[0u8; 1]])),
+                    ..Default::default()
+                },
+            ),
+            (
+                p2tr.clone(),
+                psbt::Input {
+                    tap_internal_key: Some(x_only_pk),
+                    ..Default::default()
+                },
+            ),
+            (
+                p2tr,
+                psbt::Input {
+                    tap_merkle_root: Some(TapNodeHash::all_zeros()),
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn psbt_ecdsa_signing_needs_every_previous_transaction() {
+        let secp = test_secp();
+        let master = test_master_key();
+
+        for foreign in exempt_foreign_inputs(&secp) {
+            let foreign_out = foreign.0.clone();
+            let mut psbt = psbt_with_foreign_input(our_p2wpkh_input(&secp), foreign);
+            assert!(matches!(
+                validate(&secp, &master, &psbt, Network::Testnet, STRICT),
+                Err(Error::UntrustedWitnessUtxo { index: 1 })
+            ));
+            assert!(validate(&secp, &master, &psbt, Network::Testnet, TRUSTING).is_ok());
+
+            // The order of the inputs makes no difference.
+            let mut reversed = psbt.clone();
+            reversed.unsigned_tx.input.reverse();
+            reversed.inputs.reverse();
+            assert!(matches!(
+                validate(&secp, &master, &reversed, Network::Testnet, STRICT),
+                Err(Error::UntrustedWitnessUtxo { index: 0 })
+            ));
+
+            let (prev_tx, txid) = prev_tx_with_output(foreign_out);
+            psbt.unsigned_tx.input[1].previous_output.txid = txid;
+            psbt.inputs[1].non_witness_utxo = Some(prev_tx);
+            assert!(validate(&secp, &master, &psbt, Network::Testnet, STRICT).is_ok());
+        }
+    }
+
+    #[test]
+    fn psbt_taproot_signing_accepts_exempt_foreign_inputs() {
+        let secp = test_secp();
+        let master = test_master_key();
+
+        for foreign in exempt_foreign_inputs(&secp) {
+            let psbt = psbt_with_foreign_input(our_p2tr_input(&secp), foreign);
+            assert!(validate(&secp, &master, &psbt, Network::Testnet, STRICT).is_ok());
+        }
     }
 
     #[test]

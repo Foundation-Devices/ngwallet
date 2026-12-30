@@ -31,6 +31,9 @@ pub struct ValidationOptions<'a> {
     /// registered multisig configuration used to validate inputs and change.
     pub registered_multisig: Option<&'a MultiSigDetails>,
     /// whether `witness_utxo` may be trusted without the full previous transaction.
+    ///
+    /// When false, Taproot and finalized inputs are the only ones that may omit
+    /// it, and only if all the inputs we sign are Taproot.
     pub trust_witness_utxo: bool,
 }
 
@@ -470,6 +473,8 @@ where
         return Err(Error::CantSign(fingerprints));
     }
 
+    let mut first_unverified_input = None;
+    let mut signs_ecdsa = false;
     for (i, input) in psbt.inputs.iter().enumerate() {
         let Some(txin) = psbt.unsigned_tx.input.get(i) else {
             return Err(Error::MissingInput { index: i });
@@ -480,6 +485,8 @@ where
             if computed_txid != txin.previous_output.txid {
                 return Err(Error::FraudulentInput { index: i });
             }
+        } else {
+            first_unverified_input.get_or_insert(i);
         }
 
         let funding_utxo =
@@ -528,6 +535,7 @@ where
         if !is_our_input {
             continue;
         }
+        signs_ecdsa |= !funding_utxo.script_pubkey.is_p2tr();
 
         if funding_utxo.script_pubkey.is_p2tr() {
             // Only single-sig P2TR supported for now.
@@ -753,6 +761,17 @@ where
             // would be signed. TODO: Change to UnknownInputScript
             return Err(Error::UnknownOutputScript { index: i });
         }
+    }
+
+    // An ECDSA signature commits to its own input's amount at most, so the fee
+    // is only certain when every input comes with its previous transaction,
+    // foreign and finalized ones included. Taproot signatures commit to the
+    // amounts of all inputs.
+    if !options.trust_witness_utxo
+        && signs_ecdsa
+        && let Some(index) = first_unverified_input
+    {
+        return Err(Error::UntrustedWitnessUtxo { index });
     }
 
     let mut total_with_self_send = Amount::ZERO;
