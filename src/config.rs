@@ -41,7 +41,8 @@ pub const ACCEPTED_FORMATS: &[AddressType] =
     &[AddressType::P2sh, AddressType::P2wsh, AddressType::P2ShWsh];
 
 /// Rewrites a SLIP-132 prefixed multisig extended public key to its canonical
-/// `xpub`/`tpub` form so that `bip32::Xpub::from_str` will accept it.
+/// `xpub`/`tpub` form so that `bip32::Xpub::from_str` will accept it, and
+/// returns the script type the prefix stands for.
 ///
 /// Handles exactly the four multisig SLIP-132 encodings:
 ///   * `Ypub` (mainnet P2SH-P2WSH)
@@ -57,32 +58,32 @@ pub const ACCEPTED_FORMATS: &[AddressType] =
 //
 // BlueWallet emits `Zpub` whenever the multisig Format is P2WSH, which caused
 // `from_config` to fail on otherwise-valid imports — see SFT-6907.
-fn normalize_slip132(key: &str) -> String {
+fn normalize_slip132(key: &str) -> (String, Option<AddressType>) {
     const XPUB: [u8; 4] = [0x04, 0x88, 0xB2, 0x1E];
     const TPUB: [u8; 4] = [0x04, 0x35, 0x87, 0xCF];
-    const MAPPINGS: &[([u8; 4], [u8; 4])] = &[
-        ([0x02, 0x95, 0xB4, 0x3F], XPUB), // Ypub (mainnet P2SH-P2WSH)
-        ([0x02, 0xAA, 0x7E, 0xD3], XPUB), // Zpub (mainnet P2WSH)
-        ([0x02, 0x42, 0x89, 0xEF], TPUB), // Upub (testnet P2SH-P2WSH)
-        ([0x02, 0x57, 0x54, 0x83], TPUB), // Vpub (testnet P2WSH)
+    const MAPPINGS: &[([u8; 4], [u8; 4], AddressType)] = &[
+        ([0x02, 0x95, 0xB4, 0x3F], XPUB, AddressType::P2ShWsh), // Ypub (mainnet)
+        ([0x02, 0xAA, 0x7E, 0xD3], XPUB, AddressType::P2wsh),   // Zpub (mainnet)
+        ([0x02, 0x42, 0x89, 0xEF], TPUB, AddressType::P2ShWsh), // Upub (testnet)
+        ([0x02, 0x57, 0x54, 0x83], TPUB, AddressType::P2wsh),   // Vpub (testnet)
     ];
 
     let Ok(mut bytes) = bitcoin::base58::decode_check(key) else {
-        return key.to_string();
+        return (key.to_string(), None);
     };
     if bytes.len() < 4 {
-        return key.to_string();
+        return (key.to_string(), None);
     }
-    for (from, to) in MAPPINGS {
+    for (from, to, format) in MAPPINGS {
         if &bytes[..4] == from {
             bytes[..4].copy_from_slice(to);
-            return bitcoin::base58::encode_check(&bytes);
+            return (bitcoin::base58::encode_check(&bytes), Some(*format));
         }
     }
-    key.to_string()
+    (key.to_string(), None)
 }
 
-fn normalize_descriptor_slip132(descriptor: &str) -> anyhow::Result<String> {
+fn normalize_descriptor_slip132(descriptor: &str) -> anyhow::Result<(String, Vec<AddressType>)> {
     let body = match descriptor.split_once('#') {
         Some((body, checksum)) if checksum == desc_checksum(body)? => body,
         Some(_) => anyhow::bail!("Invalid descriptor checksum"),
@@ -91,11 +92,29 @@ fn normalize_descriptor_slip132(descriptor: &str) -> anyhow::Result<String> {
 
     static SLIP132_KEY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[YZUV]pub[1-9A-HJ-NP-Za-km-z]+").unwrap());
-    Ok(SLIP132_KEY
+    let mut key_formats = Vec::new();
+    let descriptor = SLIP132_KEY
         .replace_all(body, |captures: &regex::Captures<'_>| {
-            normalize_slip132(&captures[0])
+            let (key, key_format) = normalize_slip132(&captures[0]);
+            key_formats.extend(key_format);
+            key
         })
-        .into_owned())
+        .into_owned();
+    Ok((descriptor, key_formats))
+}
+
+/// Refuses keys whose SLIP-132 prefix stands for another script type than the
+/// wallet's. The coordinator may mean either one, and the wrong one shows
+/// addresses it doesn't watch.
+fn check_slip132_formats(key_formats: &[AddressType], format: AddressType) -> anyhow::Result<()> {
+    if let Some(key_format) = key_formats.iter().find(|f| **f != format) {
+        anyhow::bail!(
+            "Multisig has format {}, but a key with the prefix for {}",
+            format.to_export_string(),
+            key_format.to_export_string()
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -343,6 +362,7 @@ impl MultiSigDetails {
         let mut derivation: Option<DerivationPath> = None;
         let mut format: Option<AddressType> = None;
         let mut signers: Vec<MultiSigSigner> = Vec::new();
+        let mut key_formats: Vec<AddressType> = Vec::new();
         let pattern = Regex::new(r"(\d+)\D*(\d+)")?;
 
         for (i, line) in config.lines().enumerate() {
@@ -410,7 +430,9 @@ impl MultiSigDetails {
                     let fingerprint = Fingerprint::from_str(other).with_context(
                         || "Unnamed keys in a multisig format should be valid fingerprints",
                     )?;
-                    let pubkey = Xpub::from_str(&normalize_slip132(&value))?;
+                    let (pubkey, key_format) = normalize_slip132(&value);
+                    let pubkey = Xpub::from_str(&pubkey)?;
+                    key_formats.extend(key_format);
 
                     match derivation {
                         Some(ref d) => {
@@ -439,6 +461,7 @@ impl MultiSigDetails {
             None,
             signers.clone(),
         )?;
+        check_slip132_formats(&key_formats, res.format)?;
 
         let name = name.unwrap_or(res.default_name());
 
@@ -641,10 +664,10 @@ impl MultiSigDetails {
     }
 
     pub fn from_descriptor(descriptor: &str) -> Result<(Self, String), anyhow::Error> {
-        let descriptor = normalize_descriptor_slip132(descriptor)?;
+        let (descriptor, key_formats) = normalize_descriptor_slip132(descriptor)?;
         let descriptor = BdkDescriptor::<DescriptorPublicKey>::from_str(&descriptor)?;
 
-        match descriptor {
+        let (details, name) = match descriptor {
             BdkDescriptor::Sh(desc) => match desc.into_inner() {
                 ShInner::SortedMulti(ms) => Self::from_sorted_multi(AddressType::P2sh, ms),
                 ShInner::Wsh(d) => match d.into_inner() {
@@ -664,7 +687,9 @@ impl MultiSigDetails {
                 ),
             },
             _ => anyhow::bail!("Multisig descriptors should start with Sh() or Wsh()."),
-        }
+        }?;
+        check_slip132_formats(&key_formats, details.format)?;
+        Ok((details, name))
     }
 
     fn signer_to_xpub(
@@ -2065,19 +2090,20 @@ Format: P2WSH
     #[test]
     fn normalize_slip132_passes_xpub_through_unchanged() {
         let xpub = "xpub6ESpvmZa75rCQWKik2KoCZrjTi6xhSubZKJ25rbtgZRk2g9tZTJqubhaGD3dJeqruw9KMCaanoEfJ1PVtBXiwTuuqLVwk9ucqkRv1sKWiEC";
-        assert_eq!(normalize_slip132(xpub), xpub);
+        assert_eq!(normalize_slip132(xpub), (xpub.to_string(), None));
     }
 
     #[test]
     fn normalize_slip132_passes_tpub_through_unchanged() {
         let tpub = "tpubDFUc8ddWCzA8kC195Zn6UitBcBGXbPbtjktU2dk2Deprnf6sR15GAyHLQKUjAPa3gqD74g7Eea3NSqkb9FfYRZzEm2MTbCtTDZAKSHezJwb";
-        assert_eq!(normalize_slip132(tpub), tpub);
+        assert_eq!(normalize_slip132(tpub), (tpub.to_string(), None));
     }
 
     #[test]
     fn normalize_slip132_passes_garbage_through_unchanged() {
-        assert_eq!(normalize_slip132("not-a-real-xpub"), "not-a-real-xpub");
-        assert_eq!(normalize_slip132(""), "");
+        for garbage in ["not-a-real-xpub", ""] {
+            assert_eq!(normalize_slip132(garbage), (garbage.to_string(), None));
+        }
     }
 
     #[test]
@@ -2085,9 +2111,10 @@ Format: P2WSH
         // Real BlueWallet-emitted P2WSH Zpub — after normalization it must
         // parse as a standard extended public key.
         let zpub = "Zpub75VbUBtx3Mx8Z4vxYGGhwPPHnL6vYqGhyVq8iEbDbbZSwGw8uZQvhPuH2FnwoN2JGhvGqB4jBrHzhwfGk2Mui78RoYUXzCzGVutX9xea215";
-        let normalized = normalize_slip132(zpub);
+        let (normalized, format) = normalize_slip132(zpub);
         assert!(normalized.starts_with("xpub"));
         assert!(Xpub::from_str(&normalized).is_ok());
+        assert_eq!(format, Some(AddressType::P2wsh));
     }
 
     // Round-trips the other three supported multisig encodings by taking a
@@ -2101,49 +2128,126 @@ Format: P2WSH
         bitcoin::base58::encode_check(&bytes)
     }
 
-    fn roundtrip_through_prefix(canonical: &str, slip132_version: [u8; 4], prefix: &str) {
+    fn roundtrip_through_prefix(
+        canonical: &str,
+        slip132_version: [u8; 4],
+        prefix: &str,
+        format: AddressType,
+    ) {
         let slip132 = xpub_with_version(canonical, slip132_version);
         assert!(
             slip132.starts_with(prefix),
             "expected {prefix}…, got {slip132}"
         );
-        assert_eq!(normalize_slip132(&slip132), canonical);
+        assert_eq!(
+            normalize_slip132(&slip132),
+            (canonical.to_string(), Some(format))
+        );
     }
 
     #[test]
     fn normalize_slip132_ypub_roundtrips_to_xpub() {
         let xpub = "xpub6ESpvmZa75rCQWKik2KoCZrjTi6xhSubZKJ25rbtgZRk2g9tZTJqubhaGD3dJeqruw9KMCaanoEfJ1PVtBXiwTuuqLVwk9ucqkRv1sKWiEC";
-        roundtrip_through_prefix(xpub, [0x02, 0x95, 0xB4, 0x3F], "Ypub");
+        roundtrip_through_prefix(xpub, [0x02, 0x95, 0xB4, 0x3F], "Ypub", AddressType::P2ShWsh);
     }
 
     #[test]
     fn normalize_slip132_vpub_roundtrips_to_tpub() {
         let tpub = "tpubDFUc8ddWCzA8kC195Zn6UitBcBGXbPbtjktU2dk2Deprnf6sR15GAyHLQKUjAPa3gqD74g7Eea3NSqkb9FfYRZzEm2MTbCtTDZAKSHezJwb";
-        roundtrip_through_prefix(tpub, [0x02, 0x57, 0x54, 0x83], "Vpub");
+        roundtrip_through_prefix(tpub, [0x02, 0x57, 0x54, 0x83], "Vpub", AddressType::P2wsh);
     }
 
     #[test]
     fn normalize_slip132_upub_roundtrips_to_tpub() {
         let tpub = "tpubDFUc8ddWCzA8kC195Zn6UitBcBGXbPbtjktU2dk2Deprnf6sR15GAyHLQKUjAPa3gqD74g7Eea3NSqkb9FfYRZzEm2MTbCtTDZAKSHezJwb";
-        roundtrip_through_prefix(tpub, [0x02, 0x42, 0x89, 0xEF], "Upub");
+        roundtrip_through_prefix(tpub, [0x02, 0x42, 0x89, 0xEF], "Upub", AddressType::P2ShWsh);
     }
 
     #[test]
     fn normalize_descriptor_slip132_keys() {
         let main = "xpub6ESpvmZa75rCQWKik2KoCZrjTi6xhSubZKJ25rbtgZRk2g9tZTJqubhaGD3dJeqruw9KMCaanoEfJ1PVtBXiwTuuqLVwk9ucqkRv1sKWiEC";
         let test = "tpubDFUc8ddWCzA8kC195Zn6UitBcBGXbPbtjktU2dk2Deprnf6sR15GAyHLQKUjAPa3gqD74g7Eea3NSqkb9FfYRZzEm2MTbCtTDZAKSHezJwb";
-        for (canonical, version) in [
-            (main, [0x02, 0x95, 0xB4, 0x3F]),
-            (main, [0x02, 0xAA, 0x7E, 0xD3]),
-            (test, [0x02, 0x42, 0x89, 0xEF]),
-            (test, [0x02, 0x57, 0x54, 0x83]),
+        for (canonical, version, format) in [
+            (main, [0x02, 0x95, 0xB4, 0x3F], AddressType::P2ShWsh),
+            (main, [0x02, 0xAA, 0x7E, 0xD3], AddressType::P2wsh),
+            (test, [0x02, 0x42, 0x89, 0xEF], AddressType::P2ShWsh),
+            (test, [0x02, 0x57, 0x54, 0x83], AddressType::P2wsh),
         ] {
             let key = xpub_with_version(canonical, version);
             let descriptor = format!("wsh(pk({key}))");
             assert_eq!(
                 normalize_descriptor_slip132(&descriptor).unwrap(),
-                format!("wsh(pk({canonical}))")
+                (format!("wsh(pk({canonical}))"), vec![format])
             );
+        }
+    }
+
+    #[test]
+    fn multisig_import_rejects_slip132_keys_of_another_format() {
+        const KEYS: [&str; 2] = [
+            "xpub6ESpvmZa75rCQWKik2KoCZrjTi6xhSubZKJ25rbtgZRk2g9tZTJqubhaGD3dJeqruw9KMCaanoEfJ1PVtBXiwTuuqLVwk9ucqkRv1sKWiEC",
+            "xpub6EPJuK8Ejz82nKc7PsRgcYqdcQH9G1ZikCTasr9i79CbXxMMiPfxEyA14S6HPTHufmcQR7x8t5L3BP9tRfm9EBRBPic2xV892j9z4ePESae",
+        ];
+        let with_network = |key: &str, network| {
+            let mut xpub = Xpub::from_str(key).unwrap();
+            xpub.network = network;
+            xpub.to_string()
+        };
+
+        for (version, network, key_format) in [
+            (
+                [0x02, 0x95, 0xB4, 0x3F],
+                BtcNetworkKind::Main,
+                AddressType::P2ShWsh,
+            ),
+            (
+                [0x02, 0xAA, 0x7E, 0xD3],
+                BtcNetworkKind::Main,
+                AddressType::P2wsh,
+            ),
+            (
+                [0x02, 0x42, 0x89, 0xEF],
+                BtcNetworkKind::Test,
+                AddressType::P2ShWsh,
+            ),
+            (
+                [0x02, 0x57, 0x54, 0x83],
+                BtcNetworkKind::Test,
+                AddressType::P2wsh,
+            ),
+        ] {
+            let plain = KEYS.map(|key| with_network(key, network));
+            let prefixed = plain.each_ref().map(|key| xpub_with_version(key, version));
+            // One prefixed key is enough to contradict the format.
+            for [a, b] in [&prefixed, &[plain[0].clone(), prefixed[1].clone()]] {
+                for (format, open, close) in [
+                    (AddressType::P2sh, "sh(", ")"),
+                    (AddressType::P2wsh, "wsh(", ")"),
+                    (AddressType::P2ShWsh, "sh(wsh(", "))"),
+                ] {
+                    let name = format.to_export_string();
+                    let keys = format!("Derivation: m/48'/0'/0'/1'\n71C8BD85: {a}\nAB88DE89: {b}");
+                    let descriptor = format!(
+                        "{open}sortedmulti(2,[71c8bd85/48h/0h/0h/1h]{a}/<0;1>/*,[ab88de89/48h/0h/0h/1h]{b}/<0;1>/*){close}"
+                    );
+                    for result in [
+                        MultiSigDetails::from_config(&format!(
+                            "Policy: 2 of 2\nFormat: {name}\n{keys}"
+                        )),
+                        MultiSigDetails::from_config(&format!(
+                            "Policy: 2 of 2\n{keys}\nFormat: {name}"
+                        )),
+                        MultiSigDetails::from_descriptor(&descriptor),
+                    ] {
+                        if format == key_format {
+                            assert_eq!(result.unwrap().0.format, format);
+                        } else {
+                            let error = result.unwrap_err().to_string();
+                            assert!(error.contains("a key with the prefix for"), "{error}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2158,7 +2262,7 @@ Format: P2WSH
         bytes[..4].copy_from_slice(&[0x04, 0xB2, 0x47, 0x46]); // zpub (BIP84 singlesig)
         let zpub = bitcoin::base58::encode_check(&bytes);
         assert!(zpub.starts_with("zpub"));
-        assert_eq!(normalize_slip132(&zpub), zpub);
+        assert_eq!(normalize_slip132(&zpub), (zpub, None));
     }
 
     // Build a `Terminal::WitnessScriptHash(SortedMultisig(...))` tree from
