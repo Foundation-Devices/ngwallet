@@ -73,8 +73,12 @@ fn keys_at_roots(
 fn multi_script(threshold: i64, keys: impl IntoIterator<Item = SecpPublicKey>) -> ScriptBuf {
     let mut keys: Vec<_> = keys.into_iter().collect();
     keys.sort_by_key(|k| k.serialize());
+    multi_script_in_order(threshold, &keys)
+}
+
+fn multi_script_in_order(threshold: i64, keys: &[SecpPublicKey]) -> ScriptBuf {
     let mut builder = Builder::new().push_int(threshold);
-    for key in &keys {
+    for key in keys {
         builder = builder.push_key(&BitcoinPublicKey::new(*key));
     }
     builder
@@ -435,6 +439,81 @@ fn discovery_mode_reports_descriptors_but_never_change() {
             result.display_total(),
             Amount::from_sat(CHANGE_SATS + PAYMENT_SATS)
         );
+    }
+}
+
+/// Replace the honest input by one spending `script`, and discover its wallet.
+fn discover_input(
+    format: AddressType,
+    script: &ScriptBuf,
+    keys: &Keys,
+) -> Result<TransactionDetails, Error> {
+    let (mut psbt, _) = honest_psbt(format);
+    let (txin, input) = input_for(format, script, INPUT_SATS, keys);
+    psbt.unsigned_tx.input[0] = txin;
+    psbt.inputs[0] = input;
+    discover(&psbt)
+}
+
+fn discover(psbt: &Psbt) -> Result<TransactionDetails, Error> {
+    validate(
+        &Secp256k1::new(),
+        &master(1),
+        psbt,
+        NETWORK,
+        ValidationOptions::default(),
+    )
+}
+
+/// A `multi` wallet has other addresses than the `sortedmulti` one with the
+/// same keys, so it can't be discovered as that.
+#[test]
+fn discovery_rejects_unsorted_scripts() {
+    for format in FORMATS {
+        let acct = account_path(format, 0);
+        let keys = keys_at(&Secp256k1::new(), &acct, "0/0", &[master(1), master(2)]);
+        let mut in_order = [keys[0].0, keys[1].0];
+        in_order.sort_by_key(|key| key.serialize());
+
+        let sorted = multi_script_in_order(2, &in_order);
+        assert!(discover_input(format, &sorted, &keys).is_ok());
+
+        in_order.reverse();
+        let unsorted = multi_script_in_order(2, &in_order);
+        assert!(matches!(
+            discover_input(format, &unsorted, &keys),
+            Err(Error::InvalidMultisigScript { index: 0 })
+        ));
+    }
+}
+
+/// Metadata that describes another wallet than the one holding the coin must
+/// not be reported as that coin's wallet.
+#[test]
+fn discovery_requires_the_wallet_to_derive_the_coin() {
+    for format in FORMATS {
+        let secp = Secp256k1::new();
+        let acct = account_path(format, 0);
+
+        // Another key's xpub under the cosigner's fingerprint and path.
+        let (mut psbt, _) = honest_psbt(format);
+        let source = psbt
+            .xpub
+            .remove(&xpub_at(&secp, &master(2), &acct))
+            .unwrap();
+        psbt.xpub.insert(xpub_at(&secp, &master(3), &acct), source);
+        assert!(matches!(
+            discover(&psbt),
+            Err(Error::InvalidMultisigDescriptor)
+        ));
+
+        // A 2-of-3 script with the derivations of only two of its keys.
+        let keys = keys_at(&secp, &acct, "0/0", &[master(1), master(2), master(3)]);
+        let script = multi_script(2, keys.iter().map(|(key, _, _)| *key));
+        assert!(matches!(
+            discover_input(format, &script, &keys[..2]),
+            Err(Error::InvalidMultisigDescriptor)
+        ));
     }
 }
 
