@@ -266,7 +266,7 @@ impl MultiSigDetails {
             );
         }
 
-        if policy_total_keys >= MULTI_SIG_SIGNER_LIMIT {
+        if policy_total_keys > MULTI_SIG_SIGNER_LIMIT {
             anyhow::bail!(
                 "Multisig has {} signers, limit is {}",
                 signers.len(),
