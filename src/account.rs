@@ -100,19 +100,6 @@ impl RemoteUpdate {
     }
 }
 
-pub fn get_persister_file_name(internal: &str, external: Option<&str>) -> String {
-    fn get_last_eight_chars(s: &str) -> Option<String> {
-        if s.chars().count() >= 6 {
-            Some(s.chars().skip(s.chars().count() - 6).collect())
-        } else {
-            None
-        }
-    }
-    let internal_id = get_last_eight_chars(internal).unwrap_or("".to_string());
-    let external_id = get_last_eight_chars(external.unwrap_or("")).unwrap_or("".to_string());
-    format!("{internal_id}_{external_id}.sqlite")
-}
-
 impl<P: WalletPersister> NgAccount<P> {
     pub fn new_from_descriptors(
         ng_account_config: NgAccountConfig,

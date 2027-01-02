@@ -374,47 +374,6 @@ mod tests {
         );
     }
 
-    //noinspection RsExternalLinter
-    // #[test]
-    // #[cfg(feature = "envoy")]
-    // fn open_wallet() {
-    //     let wallet_file = get_persister_file_name(INTERNAL_DESCRIPTOR, Some(EXTERNAL_DESCRIPTOR));
-    //     println!("Opening database at: {}", wallet_file);
-    //
-    //     let connection = Connection::open(wallet_file).unwrap();
-    //     // let connection = Connection::open_in_memory().unwrap();
-    //
-    //     let mut account = NgAccount::open_account(
-    //         "./".to_string(),
-    //         Arc::new(Mutex::new(connection)),
-    //         None::<FileBackend>,
-    //     );
-    //     //
-    //
-    //     for request in account.full_scan_request().into_iter() {
-    //         let update = NgWallet::<Connection>::scan(request, ELECTRUM_SERVER, None, None).unwrap();
-    //         account.apply(Update::from(update)).unwrap();
-    //     }
-    //
-    //     let addresses = account.next_address().unwrap();
-    //     println!(
-    //         "Generated address {} at index {}",
-    //         addresses[0].address, addresses[0].index
-    //     );
-    //     let balance = account.balance().unwrap();
-    //     println!("Wallet balance: {} sat\n", balance.total().to_sat());
-    //
-    //     let balance = account.balance().unwrap();
-    //
-    //     assert!(balance.total().to_sat() > 0);
-    //     let transactions = account.transactions().unwrap();
-    //     let utxos = account.utxos().unwrap_or_default();
-    //
-    //     assert!(!transactions.is_empty());
-    //     assert!(!utxos.is_empty());
-    //     drop(account)
-    // }
-
     #[test]
     #[cfg(feature = "envoy")]
     fn check_hot_wallet_backup() {
