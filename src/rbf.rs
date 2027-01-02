@@ -112,7 +112,12 @@ impl<P: WalletPersister> NgAccount<P> {
         //self spend
         if bitcoin_transaction.fee == (bitcoin_transaction.amount.unsigned_abs()) {
             for output in bitcoin_transaction.clone().outputs {
-                if let Some(KeyChain::External) = output.keychain {
+                //output.keychain is only set for addresses of the wallet that listed the
+                //transaction, and the payment may be to another wallet of the account
+                let derivation = Address::from_str(&output.address)
+                    .ok()
+                    .and_then(|a| self.derivation_of_spk(a.assume_checked().script_pubkey()));
+                if let Some((KeychainKind::External, _)) = derivation {
                     receive_amount = output.amount;
                 }
             }
@@ -534,24 +539,20 @@ impl<P: WalletPersister> NgAccount<P> {
         Network::Bitcoin
     }
 
-    //finds the wallet index that has sent the transaction
-    //user can make self-transfers with internal wallets
-    //for fee bump, wallet that sent the transaction is used
+    //finds the first wallet that owns an input of the transaction
+    //in a transfer between the account's own wallets, the receiving wallet holds the
+    //transaction too, but only the sending wallet can bump it
     fn find_outgoing_wallet_index(wallets: &[NgWallet<P>], tx_id: Txid) -> usize {
-        let mut wallet_index = 0;
-        for (index, wallet) in wallets.iter().enumerate() {
-            let wallet = wallet.bdk_wallet.lock().unwrap();
-            let tx = wallet.get_tx(tx_id);
-            if let Some(tx) = tx {
-                let (sent, received) = wallet.sent_and_received(&tx.tx_node.tx);
-                let amount: i64 = (received.to_sat() as i64) - (sent.to_sat() as i64);
-                if amount < 0 {
-                    wallet_index = index;
-                }
-                break;
-            }
-        }
-        wallet_index
+        wallets
+            .iter()
+            .position(|wallet| {
+                let wallet = wallet.bdk_wallet.lock().unwrap();
+                wallet.get_tx(tx_id).is_some_and(|tx| {
+                    let (sent, _) = wallet.sent_and_received(&tx.tx_node.tx);
+                    sent > Amount::ZERO
+                })
+            })
+            .unwrap_or(0)
     }
 
     #[cfg(feature = "envoy")]
