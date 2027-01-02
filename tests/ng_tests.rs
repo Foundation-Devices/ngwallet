@@ -1061,6 +1061,74 @@ mod tests {
         assert!(has_output_note, "Missing output note in BIP-329 export");
     }
 
+    #[cfg(feature = "envoy")]
+    fn bip329_values(account: &NgAccount<Connection>, item_type: &str, field: &str) -> Vec<String> {
+        account
+            .get_bip329_data()
+            .unwrap()
+            .iter()
+            .map(|entry| serde_json::from_str::<serde_json::Value>(entry).unwrap())
+            .filter(|entry| entry["type"] == item_type)
+            .map(|entry| entry[field].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    #[cfg(feature = "envoy")]
+    fn bip329_tx_origin_is_the_descriptor_without_keys() {
+        let mut account = utils::tests_util::get_ng_hot_wallet();
+        utils::tests_util::add_funds_to_wallet(&mut account);
+
+        assert_eq!(
+            bip329_values(&account, "tx", "origin"),
+            ["tr([20a6ab53/86'/1'/0'])", "wpkh([20a6ab53/84'/1'/0'])"]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "envoy")]
+    fn bip329_multisig_export_covers_every_signer() {
+        const SIGNER_A: &str = "tpubDFUc8ddWCzA8kC195Zn6UitBcBGXbPbtjktU2dk2Deprnf6sR15GAyHLQKUjAPa3gqD74g7Eea3NSqkb9FfYRZzEm2MTbCtTDZAKSHezJwb";
+        const SIGNER_B: &str = "tpubDFGqX4Ge633XixPNo4uF5h6sPkv32bwJrknDmmPGMq8Tn3Pu9QgWfk5hUiDe7gvv2eaFeaHXgjiZwKvnP3AhusoaWBK3qTv8cznyHxxGoSF";
+
+        for (prefix, suffix) in [("wsh(", ")"), ("sh(wsh(", "))"), ("sh(", ")")] {
+            let descriptor = |keychain: u32| {
+                format!(
+                    "{prefix}sortedmulti(2,[ab88de89/48'/1'/0'/2']{SIGNER_A}/{keychain}/*,[662a42e4/48'/1'/0'/2']{SIGNER_B}/{keychain}/*){suffix}"
+                )
+            };
+            let mut account = NgAccountBuilder::default()
+                .name("Vault".to_string())
+                .color("red".to_string())
+                .seed_has_passphrase(false)
+                .device_serial(None)
+                .date_added(None)
+                .preferred_address_type(ngwallet::utils::get_address_type(&descriptor(0)))
+                .index(0)
+                .descriptors(vec![Descriptor {
+                    internal: descriptor(1),
+                    external: Some(descriptor(0)),
+                    bdk_persister: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
+                }])
+                .date_synced(None)
+                .account_path(None)
+                .network(Network::Signet)
+                .id("vault".to_string())
+                .build_in_memory()
+                .unwrap();
+            utils::tests_util::add_funds_to_wallet(&mut account);
+
+            assert_eq!(bip329_values(&account, "xpub", "ref"), [SIGNER_A, SIGNER_B]);
+            assert_eq!(bip329_values(&account, "xpub", "label"), ["Vault", "Vault"]);
+            assert_eq!(
+                bip329_values(&account, "tx", "origin"),
+                [format!(
+                    "{prefix}sortedmulti(2,[ab88de89/48'/1'/0'/2'],[662a42e4/48'/1'/0'/2']){suffix}"
+                )]
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // SFT-7011: RemoteUpdate authenticity, replay-protection, account-binding
     #[test]

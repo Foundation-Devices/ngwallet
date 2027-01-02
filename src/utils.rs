@@ -1,4 +1,9 @@
+use anyhow::anyhow;
 use bdk_wallet::bitcoin::{Address, Network, ScriptBuf};
+use bdk_wallet::descriptor::ExtendedDescriptor;
+use bdk_wallet::miniscript::{
+    DescriptorPublicKey, ForEachKey, MiniscriptKey, TranslatePk, Translator,
+};
 #[cfg(feature = "envoy")]
 use {
     bdk_electrum::BdkElectrumClient,
@@ -7,6 +12,7 @@ use {
 
 use crate::config::AddressType;
 use serde::Serialize;
+use std::convert::Infallible;
 
 #[derive(Serialize)]
 struct Bip329Item {
@@ -90,11 +96,70 @@ pub fn extract_xpub_from_descriptor(descriptor: &str) -> String {
         .to_string()
 }
 
-pub fn extract_descriptor_origin(desc: &str) -> String {
-    desc.find(']')
-        .map(|idx| &desc[..=idx])
-        .map(|s| format!("{s})"))
-        .unwrap_or_default()
+/// The extended public key of every signer in the descriptor.
+pub(crate) fn descriptor_xpubs(descriptor: &ExtendedDescriptor) -> Vec<String> {
+    let mut xpubs = vec![];
+    descriptor.for_each_key(|key| {
+        if let DescriptorPublicKey::XPub(key) = key {
+            xpubs.push(key.xkey.to_string());
+        }
+        true
+    });
+    xpubs
+}
+
+/// The descriptor as BIP 329 wants it in `origin`: every key cut down to its key origin, and
+/// no checksum.
+pub(crate) fn descriptor_origin(descriptor: &ExtendedDescriptor) -> anyhow::Result<String> {
+    let origins = descriptor
+        .translate_pk(&mut KeyToOrigin)
+        .map_err(|e| anyhow!("Failed to reduce the descriptor to its key origins: {e:?}"))?;
+    Ok(format!("{origins:#}"))
+}
+
+struct KeyToOrigin;
+
+impl Translator<DescriptorPublicKey, String, Infallible> for KeyToOrigin {
+    fn pk(&mut self, key: &DescriptorPublicKey) -> Result<String, Infallible> {
+        let origin = match key {
+            DescriptorPublicKey::Single(key) => &key.origin,
+            DescriptorPublicKey::XPub(key) => &key.origin,
+            DescriptorPublicKey::MultiXPub(key) => &key.origin,
+        };
+        Ok(match origin {
+            Some((fingerprint, path)) if !path.is_empty() => format!("[{fingerprint}/{path}]"),
+            // A key without an origin is its own master key.
+            _ => format!("[{}]", key.master_fingerprint()),
+        })
+    }
+
+    fn sha256(
+        &mut self,
+        hash: &<DescriptorPublicKey as MiniscriptKey>::Sha256,
+    ) -> Result<String, Infallible> {
+        Ok(hash.to_string())
+    }
+
+    fn hash256(
+        &mut self,
+        hash: &<DescriptorPublicKey as MiniscriptKey>::Hash256,
+    ) -> Result<String, Infallible> {
+        Ok(hash.to_string())
+    }
+
+    fn ripemd160(
+        &mut self,
+        hash: &<DescriptorPublicKey as MiniscriptKey>::Ripemd160,
+    ) -> Result<String, Infallible> {
+        Ok(hash.to_string())
+    }
+
+    fn hash160(
+        &mut self,
+        hash: &<DescriptorPublicKey as MiniscriptKey>::Hash160,
+    ) -> Result<String, Infallible> {
+        Ok(hash.to_string())
+    }
 }
 
 pub fn build_key_json(
