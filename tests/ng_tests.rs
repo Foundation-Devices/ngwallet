@@ -26,7 +26,7 @@ mod tests {
         bdk_wallet::bitcoin::Psbt,
         bdk_wallet::bitcoin::key::Secp256k1,
         bdk_wallet::bitcoin::psbt,
-        bdk_wallet::bitcoin::{Amount, Network, ScriptBuf, TxOut},
+        bdk_wallet::bitcoin::{Amount, Network, OutPoint, ScriptBuf, TxIn, TxOut},
         bdk_wallet::keys::bip39::Mnemonic,
         bdk_wallet::miniscript::psbt::PsbtExt,
         bdk_wallet::rusqlite::Connection,
@@ -721,6 +721,51 @@ mod tests {
                 .any(|output| output.ownership == PsbtOutputOwnership::Unknown
                     && output.script_type == "unknown")
         );
+    }
+
+    #[test]
+    #[cfg(feature = "envoy")]
+    fn parse_psbt_fee_is_unknown_with_a_foreign_input() {
+        let mut account = utils::tests_util::get_ng_watch_only_account();
+        utils::tests_util::add_funds_to_wallet(&mut account);
+
+        let wallet = account.get_coordinator_wallet();
+        let recipient = "tb1qp3s35d5579w9mtx4vkx2lngfpnwyjx8jxhveym"
+            .parse::<bdk_wallet::bitcoin::Address<_>>()
+            .unwrap()
+            .require_network(Network::Signet)
+            .unwrap();
+
+        let mut psbt = {
+            let mut bdk_wallet = wallet.bdk_wallet.lock().unwrap();
+            let mut builder = bdk_wallet.build_tx();
+            builder.add_recipient(recipient.script_pubkey(), Amount::from_sat(10_000));
+            builder.finish().unwrap()
+        };
+
+        // Every input spends one of the wallet's coins.
+        let parsed = wallet.parse_psbt(&psbt.to_string()).unwrap();
+        assert_eq!(parsed.fee, Some(psbt.fee().unwrap().to_sat()));
+
+        // Add an input spending a coin the wallet has never seen. The PSBT
+        // claims an amount for it, which the fee must not rest on.
+        psbt.unsigned_tx.input.push(TxIn {
+            previous_output: format!("{}:0", "42".repeat(32))
+                .parse::<OutPoint>()
+                .unwrap(),
+            ..Default::default()
+        });
+        psbt.inputs.push(psbt::Input {
+            witness_utxo: Some(TxOut {
+                value: Amount::from_sat(1_000_000),
+                script_pubkey: recipient.script_pubkey(),
+            }),
+            ..Default::default()
+        });
+
+        let parsed = wallet.parse_psbt(&psbt.to_string()).unwrap();
+        assert_eq!(parsed.fee, None);
+        assert_eq!(parsed.outputs.len(), psbt.unsigned_tx.output.len());
     }
 
     #[test]
