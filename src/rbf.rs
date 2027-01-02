@@ -50,12 +50,12 @@ pub enum BumpFeeError {
 // TODO: chore: cleanup duplicate code
 impl<P: WalletPersister> NgAccount<P> {
     #[cfg(feature = "envoy")]
-    fn get_address(&self, key_chain: KeychainKind) -> AddressInfo {
+    fn get_unused_address(&self, key_chain: KeychainKind) -> AddressInfo {
         self.get_coordinator_wallet()
             .bdk_wallet
             .lock()
             .unwrap()
-            .reveal_next_address(key_chain)
+            .next_unused_address(key_chain)
     }
 
     #[cfg(feature = "envoy")]
@@ -63,7 +63,6 @@ impl<P: WalletPersister> NgAccount<P> {
         &self,
         original_transaction: BitcoinTransaction,
     ) -> Result<DraftTransaction, BumpFeeError> {
-        let cancel_destination_address = self.get_address(KeychainKind::Internal);
         let unspend_outputs = self
             .utxos()
             .map_err(|_| BumpFeeError::UnableToAccessWallet)?;
@@ -75,6 +74,8 @@ impl<P: WalletPersister> NgAccount<P> {
                 return Err(BumpFeeError::ChangeOutputLocked);
             }
         }
+        //apps compose a cancellation just to show it, so composing must not use up change addresses
+        let cancel_destination_address = self.get_unused_address(KeychainKind::Internal);
         let min_sats_per_vb = Self::get_minimum_rbf_fee_rate(&original_transaction);
         self.get_rbf_draft_tx(
             vec![],
